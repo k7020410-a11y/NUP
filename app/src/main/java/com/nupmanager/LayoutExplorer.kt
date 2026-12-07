@@ -77,10 +77,60 @@ data class PaneInfo(val kind: String, val name: String, val x: Float?, val y: Fl
 data class AnalysisResult(val type: String, val valid: Boolean, val summary: String, val sections: List<String> = emptyList(), val panes: List<PaneInfo> = emptyList(), val animationTargets: List<String> = emptyList(), val messages: List<Pair<String, String>> = emptyList())
 
 object LayoutAnalyzers {
-    fun analyze(type: String, b: ByteArray): AnalysisResult = try { return when (type) { "BFLYT" -> bflyt(b); "BFLAN" -> bflan(b); "MSBT" -> msbt(b); else -> AnalysisResult(type, false, "Unsupported") } } catch (e: Throwable) { AnalysisResult(type, false, "Unreadable: ${e.message ?: "invalid structure"}") }
+    fun analyze(type: String, b: ByteArray): AnalysisResult {
+        return try {
+            when (type) { "BFLYT" -> bflyt(b); "BFLAN" -> bflan(b); "MSBT" -> msbt(b); else -> AnalysisResult(type, false, "Unsupported") }
+        } catch (e: Throwable) { AnalysisResult(type, false, "Unreadable: ${e.message ?: "invalid structure"}") }
+    }
     private fun bflyt(b: ByteArray): AnalysisResult { require(b.size >= 0x14 && ascii(b, 0, 4) == "FLYT") { "Not a BFLYT file" }; val count = u16(b, 0x10); var p = u16(b, 6); val sections = ArrayList<String>(); val panes = ArrayList<PaneInfo>(); val stack = ArrayDeque<String>(); repeat(count) { require(p + 8 <= b.size); val magic = ascii(b, p, 4); val size = u32(b, p + 4).toInt(); require(size >= 8 && p + size <= b.size); sections += "$magic ($size bytes)"; if (magic == "pas1") { } else if (magic == "pae1") { if (stack.isNotEmpty()) stack.removeLast() } else if (magic in setOf("pan1", "pic1", "txt1", "wnd1", "bnd1", "prt1", "scr1", "ali1") && size >= 0x2C + 40) { val name = ascii(b, p + 0x0C, 32); val x = f32(b, p + 0x2C); val y = f32(b, p + 0x30); val w = f32(b, p + 0x4C); val h = f32(b, p + 0x50); var align: String? = null; if (magic == "txt1" && size >= 0x5E) align = when (b[p + 0x5C].toInt() and 3) { 1 -> "Left"; 2 -> "Center"; 3 -> "Right"; else -> "Unknown" }; panes += PaneInfo(magic, name.ifBlank { "(unnamed)" }, x, y, w, h, align, stack.lastOrNull()); if (magic == "pan1" || magic == "prt1") stack.addLast(name) }; p += size }; return AnalysisResult("BFLYT", true, "Validated BFLYT: ${sections.size} sections, ${panes.size} panes", sections, panes) }
     private fun bflan(b: ByteArray): AnalysisResult { require(b.size >= 0x14 && ascii(b, 0, 4) == "FLAN") { "Not a BFLAN file" }; val count = u16(b, 0x10); var p = u16(b, 6); val sections = ArrayList<String>(); val targets = ArrayList<String>(); repeat(count) { require(p + 8 <= b.size); val m = ascii(b, p, 4); val size = u32(b, p + 4).toInt(); require(size >= 8 && p + size <= b.size); sections += "$m ($size bytes)"; if (m == "pai1" && size >= 0x14) { val entries = u16(b, p + 14); val off = u32(b, p + 16).toInt(); if (off + entries * 4 <= size) repeat(entries) { val e = p + off + u32(b, p + off + it * 4).toInt(); if (e + 32 <= p + size) targets += ascii(b, e, 28).ifBlank { "(unnamed)" } } }; p += size }; return AnalysisResult("BFLAN", true, "Validated BFLAN: ${sections.size} sections", sections, animationTargets = targets.distinct()) }
-    private fun msbt(b: ByteArray): AnalysisResult { require(b.size >= 0x20 && ascii(b, 0, 8) == "MsgStdBn") { "Not an MSBT file" }; val little = ((b[8].toInt() and 255) == 0xFF); fun i(p: Int) = ByteBuffer.wrap(b, p, 4).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).int; val n = u16(b, 0x0E); var p = 0x20; var labels: List<String> = emptyList(); var texts = emptyList<String>(); val sec = ArrayList<String>(); repeat(n) { require(p + 16 <= b.size); val m = ascii(b, p, 4); val size = i(p + 4); require(size >= 4 && p + 16 + size <= b.size); sec += "$m ($size bytes)"; val body = b.copyOfRange(p + 16, p + 16 + size); if (m == "LBL1") { val groups = ByteBuffer.wrap(body).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).int; val ls = ArrayList<String>(); repeat(groups) { val c = i4(body, 4 + it * 8, little); var at = i4(body, 8 + it * 8, little); repeat(c) { val len = body[at].toInt() and 255; if (at + 1 + len + 4 <= body.size) ls += body.copyOfRange(at + 1, at + 1 + len).toString(Charsets.UTF_8); at += 5 + len } }; labels = ls } else if (m == "TXT2") { val c = i4(body, 0, little); val ts = ArrayList<String>(); repeat(c) { val a = i4(body, 4 + it * 4, little); val e = if (it + 1 < c) i4(body, 8 + it * 4, little) else body.size; if (a in 0..e && e <= body.size) ts += body.copyOfRange(a, e).toString(if (little) Charsets.UTF_16LE else Charsets.UTF_16BE).trimEnd('\u0000') }; texts = ts }; p = (p + 16 + size + 15) and -16 }; val pairs = labels.mapIndexed { idx, l -> l to texts.getOrElse(idx) { "" } }.take(200); return AnalysisResult("MSBT", true, "Validated MSBT: ${labels.size} labels, ${texts.size} messages", sec, messages = pairs) }
+    private fun msbt(b: ByteArray): AnalysisResult {
+        require(b.size >= 0x20 && ascii(b, 0, 8) == "MsgStdBn") { "Not an MSBT file" }
+        val little = (b[8].toInt() and 255) == 0xFF
+        fun i(p: Int): Int = ByteBuffer.wrap(b, p, 4).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).int
+        val n = ByteBuffer.wrap(b, 0x0E, 2).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).short.toInt() and 0xffff
+        var p = 0x20
+        var labels: List<String> = emptyList()
+        var texts: List<String> = emptyList()
+        val sections = ArrayList<String>()
+        repeat(n) {
+            require(p + 16 <= b.size)
+            val magic = ascii(b, p, 4)
+            val size = i(p + 4)
+            require(size >= 4 && p + 16 + size <= b.size)
+            sections += "$magic ($size bytes)"
+            val body = b.copyOfRange(p + 16, p + 16 + size)
+            if (magic == "LBL1") {
+                val groups = i4(body, 0, little)
+                val found = ArrayList<String>()
+                repeat(groups) { g ->
+                    var at = i4(body, 8 + g * 8, little)
+                    val count = i4(body, 4 + g * 8, little)
+                    repeat(count) {
+                        require(at in body.indices)
+                        val len = body[at].toInt() and 255
+                        require(at + 1 + len + 4 <= body.size)
+                        found += body.copyOfRange(at + 1, at + 1 + len).toString(Charsets.UTF_8)
+                        at += 5 + len
+                    }
+                }
+                labels = found
+            } else if (magic == "TXT2") {
+                val count = i4(body, 0, little)
+                val found = ArrayList<String>()
+                repeat(count) { index ->
+                    val a = i4(body, 4 + index * 4, little)
+                    val e = if (index + 1 < count) i4(body, 8 + index * 4, little) else body.size
+                    require(a in 0..e && e <= body.size)
+                    found += body.copyOfRange(a, e).toString(if (little) Charsets.UTF_16LE else Charsets.UTF_16BE).trimEnd('\u0000')
+                }
+                texts = found
+            }
+            p = (p + 16 + size + 15) and -16
+        }
+        val pairs = labels.mapIndexed { index, label -> label to texts.getOrElse(index) { "" } }.take(200)
+        return AnalysisResult("MSBT", true, "Validated MSBT: ${labels.size} labels, ${texts.size} messages", sections, messages = pairs)
+    }
     private fun i4(b: ByteArray, p: Int, little: Boolean): Int = ByteBuffer.wrap(b, p, 4).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).int
 }
 
