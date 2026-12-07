@@ -142,7 +142,7 @@ private fun NupManagerScreen() {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF101426), Color(0xFF1D2340)))
+            .background(Brush.verticalGradient(listOf(Color(0xFF101426), Color(0xFF1D2340))))
     ) {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
