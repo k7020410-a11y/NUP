@@ -60,7 +60,11 @@ class NupExtractor(private val context: Context) {
     fun extract(
         sourceUri: Uri,
         destinationTreeUri: Uri,
-        onProgress: (completedFiles: Int, totalFiles: Int, fileName: String) -> Unit = { _, _, _ -> }
+        onProgress: (completedFiles: Int, totalFiles: Int, fileName: String) -> Unit = { _, _, _ -> },
+        outputFolderName: String? = null,
+        completedFileIndices: MutableSet<Int> = mutableSetOf(),
+        onFileCompleted: (fileIndex: Int, relativePath: String) -> Unit = { _, _ -> },
+        onOutputRoot: (Uri) -> Unit = {}
     ): Result {
         val descriptor = context.contentResolver.openFileDescriptor(sourceUri, "r")
             ?: throw NupFormatException("Cannot open the selected NUP file")
@@ -78,7 +82,10 @@ class NupExtractor(private val context: Context) {
                 val sourceName = DocumentFile.fromSingleUri(context, sourceUri)?.name ?: "package.nup"
                 val baseName = sourceName.substringBeforeLast('.', sourceName).ifBlank { "package" }
                     .replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "package" }
-                val outputRoot = createFreshOutputDirectory(destination, "${baseName}_extracted")
+                val rootName = outputFolderName ?: "${baseName}_extracted"
+                val outputRoot = if (outputFolderName == null) createFreshOutputDirectory(destination, rootName)
+                    else createOrFindOutputDirectory(destination, rootName)
+                onOutputRoot(outputRoot.uri)
                 val totalFiles = parsed.second.size
                 val estimatedBytes = parsed.second.fold(0L) { sum, entry ->
                     if (Long.MAX_VALUE - sum < entry.size) throw NupFormatException("Uncompressed size is too large")
@@ -103,7 +110,7 @@ class NupExtractor(private val context: Context) {
                         "${packageName}_${packageIndex + 1}"
                     }
                     val packageRoot = if (packageFolderName == null) outputRoot
-                        else createDirectoryExclusive(outputRoot, packageFolderName)
+                        else createOrFindDirectory(outputRoot, packageFolderName, outputFolderName != null)
                         walkDirectory(
                             raf = raf,
                             dirIndex = pkg.rootDir,
@@ -115,7 +122,10 @@ class NupExtractor(private val context: Context) {
                             depth = 0,
                             totalFiles = totalFiles,
                             estimatedBytes = estimatedBytes,
-                            onFile = { entry, relativePath ->
+                            completedFileIndices = completedFileIndices,
+                            resume = outputFolderName != null,
+                            onFile = { fileIndex, entry, relativePath ->
+                                onFileCompleted(fileIndex, relativePath)
                                 completed++
                                 extractedBytes += entry.size
                                 onProgress(completed, totalFiles, relativePath)
@@ -123,7 +133,7 @@ class NupExtractor(private val context: Context) {
                         )
                     }
                 } catch (error: Throwable) {
-                    deleteDocumentTree(outputRoot)
+                    // Keep partial output: a later worker run resumes from the durable file journal.
                     throw error
                 }
                 return Result(outputRoot.name ?: "${baseName}_extracted", completed, extractedBytes)
@@ -321,7 +331,9 @@ class NupExtractor(private val context: Context) {
         depth: Int,
         totalFiles: Int,
         estimatedBytes: Long,
-        onFile: (FileEntry, String) -> Unit
+        completedFileIndices: MutableSet<Int>,
+        resume: Boolean,
+        onFile: (Int, FileEntry, String) -> Unit
     ) {
         if (depth > 512) throw NupFormatException("NUP directory nesting is too deep")
         if (dirIndex !in directories.indices || !activeDirectories.add(dirIndex)) {
@@ -338,19 +350,26 @@ class NupExtractor(private val context: Context) {
                     if (!namesInDirectory.add(childDir.name)) {
                         throw NupFormatException("Duplicate child name in directory: ${childDir.name}")
                     }
-                    val childOutput = createDirectoryExclusive(parent, childDir.name)
+                    val childOutput = createOrFindDirectory(parent, childDir.name, resume)
                     walkDirectory(raf, nodeId.toInt(), childOutput, directories, files, children,
-                        activeDirectories, depth + 1, totalFiles, estimatedBytes, onFile)
+                        activeDirectories, depth + 1, totalFiles, estimatedBytes, completedFileIndices, resume, onFile)
                 } else {
                     val fileIndex = (nodeId - directories.size).toInt()
                     val entry = files.getOrNull(fileIndex) ?: throw NupFormatException("Invalid NUP file node")
                     if (!namesInDirectory.add(entry.name)) {
                         throw NupFormatException("Duplicate child name in directory: ${entry.name}")
                     }
+                    val existing = if (resume) parent.findFile(entry.name) else null
+                    if (fileIndex in completedFileIndices && existing != null) {
+                        onFile(fileIndex, entry, entry.name)
+                        continue
+                    }
+                    if (fileIndex in completedFileIndices) completedFileIndices.remove(fileIndex)
+                    existing?.delete()
                     val output = parent.createFile("application/octet-stream", entry.name)
                         ?: throw NupFormatException("Cannot create output file: ${entry.name}")
                     try {
-                        context.contentResolver.openOutputStream(output.uri, "w")?.buffered()?.use { stream ->
+                        context.contentResolver.openOutputStream(output.uri, "w")?.buffered(128 * 1024)?.use { stream ->
                             writeAndVerify(raf, entry, stream)
                         } ?: throw NupFormatException("Cannot write output file: ${entry.name}")
                     } catch (e: Throwable) {
@@ -363,7 +382,7 @@ class NupExtractor(private val context: Context) {
                         }
                         throw e
                     }
-                    onFile(entry, entry.name)
+                    onFile(fileIndex, entry, entry.name)
                 }
             }
         } finally {
@@ -409,6 +428,16 @@ class NupExtractor(private val context: Context) {
         return parent.createDirectory(candidate) ?: throw NupFormatException("Cannot create output folder: $candidate")
     }
 
+    private fun createOrFindOutputDirectory(parent: DocumentFile, name: String): DocumentFile {
+        validateComponent(name)
+        val existing = parent.findFile(name)
+        if (existing != null) {
+            if (!existing.isDirectory) throw NupFormatException("Resume destination exists but is not a folder: $name")
+            return existing
+        }
+        return parent.createDirectory(name) ?: throw NupFormatException("Cannot create output folder: $name")
+    }
+
     private fun deleteDocumentTree(document: DocumentFile) {
         if (document.isDirectory) document.listFiles().forEach(::deleteDocumentTree)
         document.delete()
@@ -426,6 +455,16 @@ class NupExtractor(private val context: Context) {
         // The extraction root is created fresh and every directory is created
         // once from the validated TOC. Avoiding findFile() removes one SAF
         // provider query for every directory in large archives.
+        return parent.createDirectory(name) ?: throw NupFormatException("Cannot create output folder: $name")
+    }
+
+    private fun createOrFindDirectory(parent: DocumentFile, name: String, resume: Boolean): DocumentFile {
+        if (!resume) return createDirectoryExclusive(parent, name)
+        val existing = parent.findFile(name)
+        if (existing != null) {
+            if (!existing.isDirectory) throw NupFormatException("Cannot resume: a file conflicts with folder $name")
+            return existing
+        }
         return parent.createDirectory(name) ?: throw NupFormatException("Cannot create output folder: $name")
     }
 

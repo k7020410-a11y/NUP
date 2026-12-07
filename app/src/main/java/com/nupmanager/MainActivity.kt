@@ -28,6 +28,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -63,13 +65,14 @@ class MainActivity : ComponentActivity() {
 private fun NupManagerScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val initialExtractionJob = remember { ExtractionJobStore.load(context) }
 
     var inputFolderUri by remember { mutableStateOf<Uri?>(null) }
     var inputFolderName by remember { mutableStateOf<String?>(null) }
-    var nupFileUri by remember { mutableStateOf<Uri?>(null) }
-    var nupFileName by remember { mutableStateOf<String?>(null) }
-    var extractFolderUri by remember { mutableStateOf<Uri?>(null) }
-    var extractFolderName by remember { mutableStateOf<String?>(null) }
+    var nupFileUri by remember { mutableStateOf(initialExtractionJob?.sourceUri?.let(Uri::parse)) }
+    var nupFileName by remember { mutableStateOf(if (initialExtractionJob == null) null else "Restored NUP selection") }
+    var extractFolderUri by remember { mutableStateOf(initialExtractionJob?.destinationUri?.let(Uri::parse)) }
+    var extractFolderName by remember { mutableStateOf(if (initialExtractionJob == null) null else "Restored destination") }
     var explorerNupUri by remember { mutableStateOf<Uri?>(null) }
     var explorerNupName by remember { mutableStateOf<String?>(null) }
     var explorerFolderUri by remember { mutableStateOf<Uri?>(null) }
@@ -86,6 +89,37 @@ private fun NupManagerScreen() {
     var layoutMatches by remember { mutableStateOf(emptyList<LayoutArchiveSession.ArchiveEntry>(), referentialEqualityPolicy()) }
     var preview by remember { mutableStateOf<AnalysisResult?>(null) }
     var activePage by remember { mutableStateOf(0) }
+    var extractionJob by remember { mutableStateOf(initialExtractionJob) }
+    var extractionWorkInfo by remember { mutableStateOf<WorkInfo?>(null) }
+    var isCheckingExtractionWork by remember { mutableStateOf(true) }
+    var extractionLog by remember { mutableStateOf("") }
+    var showExtractionLog by remember { mutableStateOf(false) }
+    val extractionIsRunning = extractionWorkInfo?.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val info = withContext(Dispatchers.IO) {
+                try { WorkManager.getInstance(context).getWorkInfosForUniqueWork(EXTRACTION_WORK_NAME).get().firstOrNull() }
+                catch (_: Exception) { null }
+            }
+            extractionWorkInfo = info
+            isCheckingExtractionWork = false
+            if (info != null) {
+                val current = info.progress.getInt("current", 0)
+                val total = info.progress.getInt("total", 0)
+                val file = info.progress.getString("file").orEmpty()
+                progress = if (total > 0) current.toFloat() / total else 0f
+                if (info.state == WorkInfo.State.RUNNING || info.state == WorkInfo.State.ENQUEUED) {
+                    progressText = if (file.isBlank()) "Extraction running in background..." else "Extracting ($current / $total): $file"
+                } else if (info.state == WorkInfo.State.FAILED) {
+                    status = "Extraction stopped. Resume is available; completed files are saved. ${info.outputData.getString("error").orEmpty()}"
+                } else if (info.state == WorkInfo.State.SUCCEEDED) {
+                    status = "Background extraction completed. See the log in the output folder or below."
+                }
+            }
+            delay(1000L)
+        }
+    }
 
     LaunchedEffect(layoutQuery) {
         delay(180L)
@@ -286,14 +320,14 @@ private fun NupManagerScreen() {
 
             SectionCard(title = "EXTRACT NUP", subtitle = "Open a NUP file and restore its contents to a folder") {
                 OutlinedButton(
-                    onClick = { if (!isWorking) selectNupFile.launch(arrayOf("*/*")) },
-                    enabled = !isWorking,
+                    onClick = { if (!isWorking && !extractionIsRunning) selectNupFile.launch(arrayOf("*/*")) },
+                    enabled = !isWorking && !extractionIsRunning,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
                 ) { Text(nupFileName?.let { "NUP file: $it" } ?: "Choose .nup file", maxLines = 1) }
                 Spacer(Modifier.height(9.dp))
                 OutlinedButton(
-                    onClick = { if (!isWorking) selectExtractFolder.launch(null) },
-                    enabled = !isWorking,
+                    onClick = { if (!isWorking && !extractionIsRunning) selectExtractFolder.launch(null) },
+                    enabled = !isWorking && !extractionIsRunning,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
                 ) { Text(extractFolderName?.let { "Destination: $it" } ?: "Choose destination folder", maxLines = 1) }
                 Spacer(Modifier.height(9.dp))
@@ -301,44 +335,54 @@ private fun NupManagerScreen() {
                     onClick = {
                         val archiveUri = nupFileUri ?: return@Button
                         val destinationUri = extractFolderUri ?: return@Button
-                        scope.launch {
-                            isWorking = true
+                        try {
+                            val record = ExtractionJobStore.newJob(
+                                context,
+                                archiveUri,
+                                destinationUri,
+                                nupFileName ?: "package.nup"
+                            )
+                            extractionJob = record
+                            ExtractionJobStore.enqueue(context, record)
                             progress = 0f
-                            progressText = "Reading NUP container..."
-                            status = "Extraction started. Keep the app open."
-                            try {
-                                var lastUiUpdateAt = 0L
-                                var lastUiUpdateFile = 0
-                                val result = withContext(Dispatchers.IO) {
-                                    NupExtractor(context).extract(archiveUri, destinationUri) { current, total, fileName ->
-                                        val now = android.os.SystemClock.elapsedRealtime()
-                                        if (current == total || current - lastUiUpdateFile >= 128 || now - lastUiUpdateAt >= 250L) {
-                                            lastUiUpdateAt = now
-                                            lastUiUpdateFile = current
-                                            val fraction = if (total > 0) current.toFloat() / total else 0f
-                                            scope.launch(Dispatchers.Main) {
-                                                progress = fraction
-                                                progressText = "Extracting ($current / $total): $fileName"
-                                            }
-                                        }
-                                    }
-                                }
-                                status = "Extracted ${result.extractedFiles} files (${formatBytes(result.extractedBytes)}) to ${result.outputFolderName}."
-                                Toast.makeText(context, "NUP extraction completed", Toast.LENGTH_LONG).show()
-                            } catch (error: Throwable) {
-                                Log.e("NupExtractor", "Extraction failed", error)
-                                status = "Extract failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
-                                Toast.makeText(context, "Extraction failed. See details on screen.", Toast.LENGTH_LONG).show()
-                            } finally {
-                                isWorking = false
-                                progressText = ""
-                            }
+                            status = "Extraction queued as a background task. It can resume from the last verified file."
+                        } catch (error: Throwable) {
+                            Log.e("NupExtractor", "Could not schedule extraction", error)
+                            status = "Could not start extraction: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
                         }
                     },
-                    enabled = nupFileUri != null && extractFolderUri != null && !isWorking,
+                    enabled = nupFileUri != null && extractFolderUri != null && !isWorking && !isCheckingExtractionWork && !extractionIsRunning,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8490FF))
-                ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
+                ) { Text(if (extractionIsRunning) "Extracting in background..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
+                if (extractionJob != null) {
+                    val currentJob = extractionJob!!
+                    val workState = extractionWorkInfo?.state
+                    if (workState == null || workState == WorkInfo.State.FAILED || workState == WorkInfo.State.CANCELLED) {
+                        OutlinedButton(
+                            onClick = {
+                                ExtractionJobStore.enqueue(context, currentJob, replace = true)
+                                status = "Resuming from the last completed file in ${currentJob.outputFolderName}."
+                            },
+                            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                        ) { Text("Resume from last checkpoint") }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            extractionLog = readLogTail(ExtractionJobStore.logFile(context, currentJob.id))
+                            showExtractionLog = !showExtractionLog
+                        },
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                    ) { Text(if (showExtractionLog) "Hide extraction log" else "View extraction log") }
+                    if (showExtractionLog) {
+                        Text(
+                            extractionLog.ifBlank { "The extraction log will appear when the background worker starts." },
+                            color = Color(0xFFB9C1DD), fontSize = 11.sp
+                        )
+                    }
+                    Text("Output folder: ${currentJob.outputFolderName} · progress and checkpoints are saved between app sessions.",
+                        color = Color(0xFFAEB7D5), fontSize = 11.sp)
+                }
             }
             }
 
@@ -475,10 +519,10 @@ private fun NupManagerScreen() {
             }
             }
 
-            if (isWorking) {
+            if (isWorking || extractionIsRunning) {
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp)) {
-                        Text("WORKING", fontSize = 11.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFA9B4FF))
+                        Text(if (extractionIsRunning) "EXTRACTION RUNNING IN BACKGROUND" else "WORKING", fontSize = 11.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFA9B4FF))
                         Spacer(Modifier.height(9.dp))
                         LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth(), color = Color(0xFF39D39F), trackColor = Color(0xFF3A426A))
                         Spacer(Modifier.height(8.dp))
@@ -520,4 +564,19 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024f)
     else -> "%.1f MB".format(bytes / (1024f * 1024f))
+}
+
+private fun readLogTail(file: File, maxBytes: Int = 12_000): String {
+    if (!file.exists() || file.length() == 0L) return ""
+    return try {
+        java.io.RandomAccessFile(file, "r").use { input ->
+            val start = (input.length() - maxBytes).coerceAtLeast(0L)
+            input.seek(start)
+            val bytes = ByteArray((input.length() - start).toInt())
+            input.readFully(bytes)
+            var text = String(bytes, Charsets.UTF_8)
+            if (start > 0L) text = text.substringAfter('\n', "")
+            text
+        }
+    } catch (_: Exception) { "Could not read the log file." }
 }
