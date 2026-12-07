@@ -111,8 +111,12 @@ class NupExtractionWorker(
         val log = ExtractionJobStore.logFile(applicationContext, jobId)
         val journal = FileCheckpoint(applicationContext.filesDir.resolve("nup-extraction-$jobId.checkpoint"))
         var publicLog: DocumentFile? = null
+        val pendingLocalLog = StringBuilder()
         val pendingPublicLog = StringBuilder()
         var lastNotificationAt = 0L
+        var latestCurrentBytes = -1L
+        var latestTotalBytes = -1L
+        var lastLocalFlushAt = 0L
         var lastPublicFlushAt = 0L
 
         return try {
@@ -133,8 +137,14 @@ class NupExtractionWorker(
                 },
                 onFileCompleted = { index, path ->
                     if (journal.mark(index)) {
-                        appendLog(log, "DONE index=$index path=${safeLogText(path)}")
+                        pendingLocalLog.append(timestamp()).append(" DONE index=").append(index)
+                            .append(" path=").append(safeLogText(path)).append('\n')
                         pendingPublicLog.append("${timestamp()} DONE [$index] ${safeLogText(path)}\n")
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (journal.completed.size % 16 == 0 || now - lastLocalFlushAt >= 3000L) {
+                            flushLocalLog(log, pendingLocalLog)
+                            lastLocalFlushAt = now
+                        }
                     }
                 },
                 onProgress = { current, total, name ->
@@ -143,8 +153,24 @@ class NupExtractionWorker(
                         lastNotificationAt = now
                         val shortName = name.takeLast(100)
                         runBlocking {
-                            setProgress(workDataOf("current" to current, "total" to total, "file" to shortName))
-                            setForeground(foregroundInfo("Extracting $current / $total", current, total))
+                            if (latestTotalBytes > 0L && latestCurrentBytes >= 0L) {
+                                setProgress(workDataOf(
+                                    "current" to current,
+                                    "total" to total,
+                                    "current_bytes" to latestCurrentBytes,
+                                    "total_bytes" to latestTotalBytes,
+                                    "file" to shortName
+                                ))
+                                val percent = (latestCurrentBytes.toDouble() * 100.0 / latestTotalBytes).toInt().coerceIn(0, 100)
+                                setForeground(foregroundInfo(
+                                    "Extracting ${formatBytes(latestCurrentBytes)} / ${formatBytes(latestTotalBytes)}",
+                                    percent,
+                                    100
+                                ))
+                            } else {
+                                setProgress(workDataOf("current" to current, "total" to total, "file" to shortName))
+                                setForeground(foregroundInfo("Extracting $current / $total", current, total))
+                            }
                         }
                     }
                     if (pendingPublicLog.isNotEmpty() &&
@@ -153,8 +179,30 @@ class NupExtractionWorker(
                         pendingPublicLog.clear()
                         lastPublicFlushAt = now
                     }
+                },
+                onByteProgress = { currentBytes, totalBytes, name ->
+                    latestCurrentBytes = currentBytes
+                    latestTotalBytes = totalBytes
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastNotificationAt >= 1000L || currentBytes >= totalBytes) {
+                        lastNotificationAt = now
+                        val percent = if (totalBytes > 0L) {
+                            (currentBytes.toDouble() * 100.0 / totalBytes).toInt().coerceIn(0, 100)
+                        } else 0
+                        val text = "Extracting ${formatBytes(currentBytes)} / ${formatBytes(totalBytes)}"
+                        runBlocking {
+                            setProgress(workDataOf(
+                                "current_bytes" to currentBytes,
+                                "total_bytes" to totalBytes,
+                                "file" to name.takeLast(100)
+                            ))
+                            setForeground(foregroundInfo(text, percent, 100))
+                        }
+                    }
                 }
             )
+            journal.flush()
+            flushLocalLog(log, pendingLocalLog)
             appendLog(log, "COMPLETE files=${result.extractedFiles} bytes=${result.extractedBytes} folder=${result.outputFolderName}")
             pendingPublicLog.append("${timestamp()} COMPLETE: ${result.extractedFiles} files, ${result.extractedBytes} bytes\n")
             appendPublicLog(publicLog, pendingPublicLog.toString())
@@ -164,6 +212,9 @@ class NupExtractionWorker(
             pendingPublicLog.append("${timestamp()} FAILED: ${safeLogText(error.localizedMessage ?: error.message ?: "Unknown error")}\n")
             appendPublicLog(publicLog, pendingPublicLog.toString())
             Result.failure(workDataOf("error" to (error.localizedMessage ?: error.message ?: "Unknown error")))
+        } finally {
+            try { journal.flush() } catch (_: Throwable) { }
+            try { flushLocalLog(log, pendingLocalLog) } catch (_: Throwable) { }
         }
     }
 
@@ -198,6 +249,12 @@ class NupExtractionWorker(
         }
     }
 
+    private fun flushLocalLog(file: File, pending: StringBuilder) {
+        if (pending.isEmpty()) return
+        FileOutputStream(file, true).bufferedWriter().use { it.append(pending) }
+        pending.clear()
+    }
+
     private fun appendPublicLog(document: DocumentFile?, text: String) {
         if (document == null || text.isEmpty()) return
         try {
@@ -212,16 +269,39 @@ class NupExtractionWorker(
     private fun safeLogText(value: String): String = value.replace('\n', ' ').replace('\r', ' ')
 
     private class FileCheckpoint(private val file: File) {
+        private val pending = StringBuilder()
+        private var pendingCount = 0
+        private var lastFlushAt = android.os.SystemClock.elapsedRealtime()
         val completed: MutableSet<Int> = file.takeIf { it.exists() }?.readLines()
             ?.mapNotNull { it.toIntOrNull() }?.toMutableSet() ?: mutableSetOf()
 
         fun mark(index: Int): Boolean {
             if (!completed.add(index)) return false
-            FileOutputStream(file, true).use { output ->
-                output.write("$index\n".toByteArray(Charsets.UTF_8))
-                output.fd.sync()
-            }
+            pending.append(index).append('\n')
+            pendingCount++
+            if (shouldFlush()) flush()
             return true
         }
+
+        fun shouldFlush(): Boolean = pendingCount >= 16 ||
+            (pendingCount > 0 && android.os.SystemClock.elapsedRealtime() - lastFlushAt >= 3000L)
+
+        fun flush() {
+            if (pendingCount == 0) return
+            FileOutputStream(file, true).use { output ->
+                output.write(pending.toString().toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            pending.clear()
+            pendingCount = 0
+            lastFlushAt = android.os.SystemClock.elapsedRealtime()
+        }
     }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024 -> "${bytes / 1024L} KiB"
+    bytes < 1024L * 1024 * 1024 -> "${bytes / (1024L * 1024)} MiB"
+    else -> "${bytes / (1024L * 1024 * 1024)} GiB"
 }

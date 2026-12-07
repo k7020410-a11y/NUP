@@ -64,7 +64,8 @@ class NupExtractor(private val context: Context) {
         outputFolderName: String? = null,
         completedFileIndices: MutableSet<Int> = mutableSetOf(),
         onFileCompleted: (fileIndex: Int, relativePath: String) -> Unit = { _, _ -> },
-        onOutputRoot: (Uri) -> Unit = {}
+        onOutputRoot: (Uri) -> Unit = {},
+        onByteProgress: (completedBytes: Long, totalBytes: Long, fileName: String) -> Unit = { _, _, _ -> }
     ): Result {
         val descriptor = context.contentResolver.openFileDescriptor(sourceUri, "r")
             ?: throw NupFormatException("Cannot open the selected NUP file")
@@ -124,11 +125,15 @@ class NupExtractor(private val context: Context) {
                             estimatedBytes = estimatedBytes,
                             completedFileIndices = completedFileIndices,
                             resume = outputFolderName != null,
+                            onByteProgress = { path, currentFileBytes ->
+                                onByteProgress(extractedBytes + currentFileBytes, estimatedBytes, path)
+                            },
                             onFile = { fileIndex, entry, relativePath ->
                                 onFileCompleted(fileIndex, relativePath)
                                 completed++
                                 extractedBytes += entry.size
                                 onProgress(completed, totalFiles, relativePath)
+                                onByteProgress(extractedBytes, estimatedBytes, relativePath)
                             }
                         )
                     }
@@ -333,6 +338,7 @@ class NupExtractor(private val context: Context) {
         estimatedBytes: Long,
         completedFileIndices: MutableSet<Int>,
         resume: Boolean,
+        onByteProgress: (fileName: String, currentFileBytes: Long) -> Unit,
         onFile: (Int, FileEntry, String) -> Unit
     ) {
         if (depth > 512) throw NupFormatException("NUP directory nesting is too deep")
@@ -341,6 +347,13 @@ class NupExtractor(private val context: Context) {
         }
         val dir = directories[dirIndex]
         val namesInDirectory = HashSet<String>(dir.childCount)
+        // During resume, fetch this directory's children once instead of issuing
+        // one SAF findFile query for every file. This matters for wide folders.
+        val hasFileChildren = (dir.firstChild until dir.firstChild + dir.childCount)
+            .any { (children[it].toLong() and 0xffffffffL) >= directories.size.toLong() }
+        val existingByName = if (resume && hasFileChildren) parent.listFiles().mapNotNull { child ->
+            child.name?.let { it to child }
+        }.toMap() else emptyMap()
         try {
             for (slot in dir.firstChild until dir.firstChild + dir.childCount) {
                 val nodeId = children[slot].toLong() and 0xffffffffL
@@ -352,14 +365,15 @@ class NupExtractor(private val context: Context) {
                     }
                     val childOutput = createOrFindDirectory(parent, childDir.name, resume)
                     walkDirectory(raf, nodeId.toInt(), childOutput, directories, files, children,
-                        activeDirectories, depth + 1, totalFiles, estimatedBytes, completedFileIndices, resume, onFile)
+                        activeDirectories, depth + 1, totalFiles, estimatedBytes, completedFileIndices, resume,
+                        onByteProgress, onFile)
                 } else {
                     val fileIndex = (nodeId - directories.size).toInt()
                     val entry = files.getOrNull(fileIndex) ?: throw NupFormatException("Invalid NUP file node")
                     if (!namesInDirectory.add(entry.name)) {
                         throw NupFormatException("Duplicate child name in directory: ${entry.name}")
                     }
-                    val existing = if (resume) parent.findFile(entry.name) else null
+                    val existing = if (resume) existingByName[entry.name] else null
                     if (fileIndex in completedFileIndices && existing != null) {
                         onFile(fileIndex, entry, entry.name)
                         continue
@@ -370,7 +384,7 @@ class NupExtractor(private val context: Context) {
                         ?: throw NupFormatException("Cannot create output file: ${entry.name}")
                     try {
                         context.contentResolver.openOutputStream(output.uri, "w")?.buffered(128 * 1024)?.use { stream ->
-                            writeAndVerify(raf, entry, stream)
+                            writeAndVerify(raf, entry, stream) { written -> onByteProgress(entry.name, written) }
                         } ?: throw NupFormatException("Cannot write output file: ${entry.name}")
                     } catch (e: Throwable) {
                         output.delete()
@@ -390,11 +404,18 @@ class NupExtractor(private val context: Context) {
         }
     }
 
-    private fun writeAndVerify(raf: FileChannel, entry: FileEntry, output: java.io.OutputStream) {
+    private fun writeAndVerify(
+        raf: FileChannel,
+        entry: FileEntry,
+        output: java.io.OutputStream,
+        onBytesWritten: (Long) -> Unit
+    ) {
         val digest = fileDigest.get()
         digest.reset()
         val buffer = ioBuffer.get()
         var written = 0L
+        var lastProgressBytes = 0L
+        var lastProgressAt = android.os.SystemClock.elapsedRealtime()
         if (entry.size > 0) {
             raf.position(entry.extentOffset)
             val bounded = BoundedRandomAccessInputStream(raf, entry.extentSize)
@@ -408,10 +429,17 @@ class NupExtractor(private val context: Context) {
                     output.write(buffer, 0, count)
                     digest.update(buffer, 0, count)
                     written += count
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (written - lastProgressBytes >= 8L * 1024 * 1024 || now - lastProgressAt >= 750L) {
+                        onBytesWritten(written)
+                        lastProgressBytes = written
+                        lastProgressAt = now
+                    }
                 }
                 if (input.read() != -1) throw NupFormatException("File expands beyond its declared size: ${entry.name}")
             }
         }
+        onBytesWritten(written)
         if (!MessageDigest.isEqual(digest.digest(), entry.sha256)) {
             throw NupFormatException("SHA-256 mismatch for extracted file: ${entry.name}")
         }

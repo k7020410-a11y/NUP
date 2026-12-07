@@ -1,14 +1,19 @@
 package com.nupmanager
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyColumn
@@ -94,6 +99,19 @@ private fun NupManagerScreen() {
     var isCheckingExtractionWork by remember { mutableStateOf(true) }
     var extractionLog by remember { mutableStateOf("") }
     var showExtractionLog by remember { mutableStateOf(false) }
+    var pendingNotificationJob by remember { mutableStateOf<ExtractionJobRecord?>(null) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val record = pendingNotificationJob
+        pendingNotificationJob = null
+        if (record != null) {
+            ExtractionJobStore.enqueue(context, record)
+            status = if (granted) {
+                "Extraction queued. Progress appears in the notification shade under NUP extraction."
+            } else {
+                "Extraction queued without notification permission. It continues in the background; check Android's Task Manager, or enable notifications in Settings."
+            }
+        }
+    }
     val extractionIsRunning = extractionWorkInfo?.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
 
     LaunchedEffect(Unit) {
@@ -107,10 +125,15 @@ private fun NupManagerScreen() {
             if (info != null) {
                 val current = info.progress.getInt("current", 0)
                 val total = info.progress.getInt("total", 0)
+                val currentBytes = info.progress.getLong("current_bytes", -1L)
+                val totalBytes = info.progress.getLong("total_bytes", -1L)
                 val file = info.progress.getString("file").orEmpty()
-                progress = if (total > 0) current.toFloat() / total else 0f
+                progress = if (totalBytes > 0L && currentBytes >= 0L) currentBytes.toFloat() / totalBytes
+                    else if (total > 0) current.toFloat() / total else 0f
                 if (info.state == WorkInfo.State.RUNNING || info.state == WorkInfo.State.ENQUEUED) {
-                    progressText = if (file.isBlank()) "Extraction running in background..." else "Extracting ($current / $total): $file"
+                    progressText = if (file.isBlank()) "Extraction running in background..."
+                        else if (totalBytes > 0L && currentBytes >= 0L) "Extracting ${formatBytes(currentBytes)} / ${formatBytes(totalBytes)}: $file"
+                        else "Extracting ($current / $total): $file"
                 } else if (info.state == WorkInfo.State.FAILED) {
                     status = "Extraction stopped. Resume is available; completed files are saved. ${info.outputData.getString("error").orEmpty()}"
                 } else if (info.state == WorkInfo.State.SUCCEEDED) {
@@ -343,9 +366,16 @@ private fun NupManagerScreen() {
                                 nupFileName ?: "package.nup"
                             )
                             extractionJob = record
-                            ExtractionJobStore.enqueue(context, record)
                             progress = 0f
-                            status = "Extraction queued as a background task. It can resume from the last verified file."
+                            val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            if (needsPermission) {
+                                pendingNotificationJob = record
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                ExtractionJobStore.enqueue(context, record)
+                                status = "Extraction queued as a background task. Progress appears in the notification shade under NUP extraction."
+                            }
                         } catch (error: Throwable) {
                             Log.e("NupExtractor", "Could not schedule extraction", error)
                             status = "Could not start extraction: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
@@ -382,6 +412,12 @@ private fun NupManagerScreen() {
                     }
                     Text("Output folder: ${currentJob.outputFolderName} · progress and checkpoints are saved between app sessions.",
                         color = Color(0xFFAEB7D5), fontSize = 11.sp)
+                    Text("The progress notification is silent and appears in the notification shade. If notifications are denied or the channel is disabled, the task remains visible in Android Task Manager.",
+                        color = Color(0xFFAEB7D5), fontSize = 11.sp)
+                    TextButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    }) { Text("Open notification settings") }
                 }
             }
             }
