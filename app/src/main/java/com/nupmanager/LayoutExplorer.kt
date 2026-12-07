@@ -11,8 +11,6 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 import kotlin.math.min
 
 private fun u32(b: ByteArray, p: Int): Long = ByteBuffer.wrap(b, p, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xffffffffL
@@ -22,18 +20,21 @@ private fun f32(b: ByteArray, p: Int): Float = ByteBuffer.wrap(b, p, 4).order(By
 private fun ascii(b: ByteArray, p: Int, n: Int): String = b.copyOfRange(p, min(p + n, b.size)).takeWhile { it.toInt() != 0 }.toByteArray().toString(Charsets.US_ASCII)
 
 class LayoutArchiveSession private constructor(private val temp: File, private val entries: List<ArchiveEntry>) {
-    data class ArchiveEntry(val path: String, val size: Long, val extentOffset: Long, val extentSize: Long, val codec: Int, val sha256: ByteArray) {
+    data class ArchiveEntry(val path: String, val size: Long, val extentOffset: Long, val extentSize: Long, val codec: Int, val sha256: ByteArray, val inlineData: ByteArray? = null) {
         val name: String get() = path.substringAfterLast('/')
         val type: String get() = when { name.endsWith(".bflyt", true) -> "BFLYT"; name.endsWith(".bflan", true) -> "BFLAN"; name.endsWith(".msbt", true) -> "MSBT"; else -> "Other" }
         val priority: Int get() = when { path.contains("dialog", true) || path.contains("message", true) || path.contains("text", true) -> 0; path.contains("window", true) || path.contains("menu", true) -> 1; else -> 2 }
     }
     fun files(): List<ArchiveEntry> = entries
-    fun read(entry: ArchiveEntry): ByteArray = RandomAccessFile(temp, "r").use { raf ->
+    fun read(entry: ArchiveEntry): ByteArray {
+        entry.inlineData?.let { return it }
+        return RandomAccessFile(temp, "r").use { raf ->
         if (entry.size > Int.MAX_VALUE) throw IllegalArgumentException("File too large for preview")
         raf.seek(entry.extentOffset)
         val bounded = object : InputStream() { var remaining = entry.extentSize; override fun read(): Int { if (remaining <= 0) return -1; val v = raf.read(); if (v >= 0) remaining--; return v }; override fun read(b: ByteArray, o: Int, l: Int): Int { if (remaining <= 0) return -1; val n = raf.read(b, o, min(l.toLong(), remaining).toInt()); if (n > 0) remaining -= n; return n } }
         val input: InputStream = if (entry.codec == 1) ZstdInputStream(bounded) else bounded
         input.use { it.readBytes() }
+        }
     }
     fun close() { temp.delete() }
     companion object {
@@ -61,13 +62,87 @@ class LayoutArchiveSession private constructor(private val temp: File, private v
                 data class RawFile(val name: String, val size: Long, val off: Long, val extent: Long, val hash: ByteArray, val codec: Int)
                 val raw = Array(files) { i -> val p = fileAt + i * 0x50; RawFile(utf8(toc, poolAt + u32(toc, p).toInt(), u32(toc, p + 4).toInt()), i64(toc, p + 8), i64(toc, p + 16), i64(toc, p + 24), toc.copyOfRange(p + 32, p + 64), toc[p + 64].toInt() and 255) }
                 val result = ArrayList<ArchiveEntry>()
-                fun walk(dir: Int, base: String, active: MutableSet<Int>) { require(active.add(dir)) { "Cyclic NUP directory" }; for (slot in dirFirst[dir] until dirFirst[dir] + dirCount[dir]) { val id = children[slot]; if (id < dirs) walk(id, if (base.isEmpty()) dirNames[id] else "$base/${dirNames[id]}", active) else { val r = raw[id - dirs]; val p = if (base.isEmpty()) r.name else "$base/${r.name}"; if (r.name.endsWith(".bflyt", true) || r.name.endsWith(".bflan", true) || r.name.endsWith(".msbt", true)) result += ArchiveEntry(p, r.size, r.off, r.extent, r.codec, r.hash) } }; active.remove(dir) }
+                fun unpackZstd(data: ByteArray): ByteArray = ZstdInputStream(data.inputStream()).use { it.readBytes() }
+                fun scanSarc(data: ByteArray, prefix: String, depth: Int) {
+                    require(depth <= 6) { "Nested SARC depth limit exceeded" }
+                    require(data.size >= 0x20 && ascii(data, 0, 4) == "SARC") { "Invalid SARC header" }
+                    val bom = u16(data, 6)
+                    val order = when (bom) { 0xFEFF -> ByteOrder.LITTLE_ENDIAN; 0xFFFE -> ByteOrder.BIG_ENDIAN; else -> error("Invalid SARC byte order") }
+                    fun word16(at: Int) = ByteBuffer.wrap(data, at, 2).order(order).short.toInt() and 0xffff
+                    fun word32(at: Int): Long = ByteBuffer.wrap(data, at, 4).order(order).int.toLong() and 0xffffffffL
+                    val headerSize = word16(4)
+                    val dataOffset = word32(12).toInt()
+                    require(headerSize >= 0x14 && dataOffset in 0x20..data.size) { "Invalid SARC bounds" }
+                    val sfat = headerSize
+                    require(sfat + 12 <= data.size && ascii(data, sfat, 4) == "SFAT") { "SARC SFAT section is missing" }
+                    val nodeCount = word16(sfat + 6)
+                    val nodesAt = sfat + word16(sfat + 4)
+                    require(nodesAt >= sfat + 12 && nodesAt.toLong() + nodeCount * 16L <= data.size) { "Invalid SARC node table" }
+                    val sfnt = nodesAt + nodeCount * 16
+                    require(sfnt + 8 <= data.size && ascii(data, sfnt, 4) == "SFNT") { "SARC SFNT section is missing" }
+                    val nameBase = sfnt + word16(sfnt + 4)
+                    repeat(nodeCount) { index ->
+                        val node = nodesAt + index * 16
+                        val attributes = word32(node + 4).toInt()
+                        val start = word32(node + 8).toInt()
+                        val end = word32(node + 12).toInt()
+                        require(start <= end && dataOffset.toLong() + end <= data.size) { "Invalid SARC file extent" }
+                        val hasName = (attributes and 0x01000000) != 0
+                        val name = if (hasName) {
+                            val nameAt = nameBase + (attributes and 0x00ffffff) * 4
+                            require(nameAt in data.indices) { "Invalid SARC filename offset" }
+                            var stop = nameAt
+                            while (stop < data.size && data[stop].toInt() != 0) stop++
+                            require(stop < data.size) { "Unterminated SARC filename" }
+                            data.copyOfRange(nameAt, stop).toString(Charsets.UTF_8)
+                        } else "file_${word32(node).toString(16)}.bin"
+                        require(name.isNotBlank() && !name.contains('/') && !name.contains('\\') && name != "." && name != "..") { "Unsafe SARC filename" }
+                        val path = if (prefix.isEmpty()) name else "$prefix/$name"
+                        val content = data.copyOfRange(dataOffset + start, dataOffset + end)
+                        val child = ArchiveEntry(path, content.size.toLong(), 0, 0, 0, ByteArray(32), content)
+                        result += child
+                        if (name.endsWith(".sarc", true) || name.endsWith(".sarc.zs", true)) {
+                            runCatching {
+                                val sarcBytes = if (name.endsWith(".zs", true)) unpackZstd(content) else content
+                                scanSarc(sarcBytes, path, depth + 1)
+                            }
+                        }
+                    }
+                }
+                fun walk(dir: Int, base: String, active: MutableSet<Int>) {
+                    require(dir in 0 until dirs && active.add(dir)) { "Cyclic or invalid NUP directory" }
+                    for (slot in dirFirst[dir] until dirFirst[dir] + dirCount[dir]) {
+                        val id = children[slot]
+                        if (id < dirs) walk(id, if (base.isEmpty()) dirNames[id] else "$base/${dirNames[id]}", active)
+                        else {
+                            val r = raw[id - dirs]
+                            val p = if (base.isEmpty()) r.name else "$base/${r.name}"
+                            val entry = ArchiveEntry(p, r.size, r.off, r.extent, r.codec, r.hash)
+                            result += entry
+                            if (r.name.endsWith(".sarc.zs", true) || r.name.endsWith(".sarc", true)) {
+                                runCatching {
+                                    val archive = readEntry(temp, entry)
+                                    val sarc = if (r.name.endsWith(".zs", true)) unpackZstd(archive) else archive
+                                    scanSarc(sarc, p, 1)
+                                }
+                            }
+                        }
+                    }
+                    active.remove(dir)
+                }
                 repeat(packages) { packageIndex ->
                     val rootDir = u32(toc, 48 + packageIndex * 0x40 + 8).toInt()
                     if (rootDir in 0 until dirs) walk(rootDir, "", HashSet())
                 }
-                return LayoutArchiveSession(temp, result.sortedWith(compareBy<ArchiveEntry> { it.priority }.thenBy { it.path.lowercase(Locale.ROOT) }))
+                return LayoutArchiveSession(temp, result.distinctBy { it.path }.sortedWith(compareBy<ArchiveEntry> { it.priority }.thenBy { it.path.lowercase(Locale.ROOT) }))
             }
+        }
+        private fun readEntry(temp: File, entry: ArchiveEntry): ByteArray = RandomAccessFile(temp, "r").use { raf ->
+            require(entry.size <= Int.MAX_VALUE) { "Archive file is too large to inspect" }
+            raf.seek(entry.extentOffset)
+            val bounded = object : InputStream() { var remaining = entry.extentSize; override fun read(): Int { if (remaining <= 0) return -1; val v = raf.read(); if (v >= 0) remaining--; return v }; override fun read(b: ByteArray, o: Int, l: Int): Int { if (remaining <= 0) return -1; val n = raf.read(b, o, min(l.toLong(), remaining).toInt()); if (n > 0) remaining -= n; return n } }
+            val stream = if (entry.codec == 1) ZstdInputStream(bounded) else bounded
+            stream.use { it.readBytes() }
         }
         private fun utf8(b: ByteArray, p: Int, n: Int): String = b.copyOfRange(p, p + n).toString(Charsets.UTF_8)
     }
@@ -134,10 +209,43 @@ object LayoutAnalyzers {
     private fun i4(b: ByteArray, p: Int, little: Boolean): Int = ByteBuffer.wrap(b, p, 4).order(if (little) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN).int
 }
 
-fun exportRtlPackage(session: LayoutArchiveSession, selected: List<LayoutArchiveSession.ArchiveEntry>, output: File) {
-    ZipOutputStream(output.outputStream().buffered()).use { zip ->
-        val report = StringBuilder("# RTL Analysis Package\n\nRead-only export. Original NUP was not modified.\n\n")
-        selected.forEach { e -> val rel = e.path; zip.putNextEntry(ZipEntry(rel)); zip.write(session.read(e)); zip.closeEntry(); val a = LayoutAnalyzers.analyze(e.type, session.read(e)); report.append("## ${e.type}: `$rel`\n\n- Size: ${e.size} bytes\n- Codec: ${e.codec}\n- Status: ${a.summary}\n"); a.panes.forEach { p -> report.append("- Pane `${p.name}` (${p.kind}), position=${p.x},${p.y}, size=${p.width}x${p.height}, alignment=${p.alignment ?: "Unknown"}\n") }; a.animationTargets.forEach { report.append("- Animation target: `$it`\n") }; a.messages.take(20).forEach { report.append("- Message `${it.first}`: ${it.second.replace("\n", " ")}\n") }; report.append("\n") }
-        zip.putNextEntry(ZipEntry("RTL_ANALYSIS_REPORT.md")); zip.write(report.toString().toByteArray(Charsets.UTF_8)); zip.closeEntry()
+fun extractSelectedFiles(context: Context, session: LayoutArchiveSession, selected: List<LayoutArchiveSession.ArchiveEntry>, destinationTreeUri: Uri): Pair<String, Int> {
+    val destination = DocumentFile.fromTreeUri(context, destinationTreeUri)
+        ?: throw IllegalArgumentException("Cannot open the selected destination folder")
+    require(destination.isDirectory && destination.canWrite()) { "The selected destination folder is not writable" }
+    var folderName = "NUP_selected"
+    var suffix = 2
+    while (destination.findFile(folderName) != null) folderName = "NUP_selected_${suffix++}"
+    val outputRoot = destination.createDirectory(folderName)
+        ?: throw IllegalStateException("Cannot create output folder")
+    val unique = selected.distinctBy { it.path }
+    // If both an archive and files inside it are selected, export the expanded contents only;
+    // a regular file and a directory cannot share the same path on Android storage.
+    val chosen = unique.filterNot { file -> unique.any { it.path.startsWith(file.path.trimEnd('/') + "/") } }
+    try {
+        chosen.forEach { entry ->
+            val parts = entry.path.split('/')
+            require(parts.isNotEmpty() && parts.all { it.isNotBlank() && it != "." && it != ".." && !it.contains('\\') && !it.contains('\u0000') }) { "Unsafe path in NUP" }
+            var parent = outputRoot
+            parts.dropLast(1).forEach { component ->
+                parent = parent.findFile(component)?.takeIf { it.isDirectory }
+                    ?: parent.createDirectory(component)
+                    ?: throw IllegalStateException("Cannot create output folder: $component")
+            }
+            val file = parent.createFile("application/octet-stream", parts.last())
+                ?: throw IllegalStateException("Cannot create output file: ${entry.name}")
+            try {
+                context.contentResolver.openOutputStream(file.uri, "w")?.use { it.write(session.read(entry)) }
+                    ?: throw IllegalStateException("Cannot write output file: ${entry.name}")
+            } catch (error: Throwable) {
+                file.delete()
+                throw error
+            }
+        }
+        return folderName to chosen.size
+    } catch (error: Throwable) {
+        fun removeTree(file: DocumentFile) { if (file.isDirectory) file.listFiles().forEach(::removeTree); file.delete() }
+        removeTree(outputRoot)
+        throw error
     }
 }

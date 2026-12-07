@@ -152,28 +152,6 @@ private fun NupManagerScreen() {
         }
     }
 
-    val createRtlPackage = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        val session = layoutSession ?: return@rememberLauncherForActivityResult
-        if (uri != null) scope.launch {
-            isWorking = true
-            try {
-                withContext(Dispatchers.IO) {
-                    val chosen = layoutEntries.filter { selectedLayoutPaths.contains(it.path) }
-                    val temp = File(context.cacheDir, "rtl-${UUID.randomUUID()}.zip")
-                    try {
-                        exportRtlPackage(session, chosen, temp)
-                        context.contentResolver.openOutputStream(uri, "w")?.use { out -> temp.inputStream().use { it.copyTo(out, 128 * 1024) } }
-                            ?: error("Cannot write ZIP output")
-                    } finally { temp.delete() }
-                }
-                status = "Exported RTL Analysis Package (${selectedLayoutPaths.size} files)."
-                Toast.makeText(context, "RTL package exported", Toast.LENGTH_LONG).show()
-            } catch (error: Throwable) {
-                status = "RTL export failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
-            } finally { isWorking = false }
-        }
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -276,7 +254,7 @@ private fun NupManagerScreen() {
                 ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
             }
 
-            SectionCard(title = "LAYOUT EXPLORER", subtitle = "Read RomFS/Layout UI files directly from a NUP without extracting them") {
+            SectionCard(title = "NUP FILE EXPLORER", subtitle = "Browse files inside NUP and SARC.ZS archives, then extract any selection to your chosen destination folder") {
                 OutlinedButton(
                     onClick = {
                         val archiveUri = nupFileUri ?: return@OutlinedButton
@@ -287,8 +265,10 @@ private fun NupManagerScreen() {
                                 layoutSession?.close()
                                 layoutSession = opened
                                 layoutEntries = opened.files()
-                                selectedLayoutPaths = opened.files().map { it.path }.toSet()
-                                status = "Found ${opened.files().size} Layout analysis files."
+                                selectedLayoutPaths = opened.files().filter { it.type != "Other" }.map { it.path }.toSet()
+                                val candidates = opened.files().count { it.type != "Other" }
+                                status = if (opened.files().isEmpty()) "No files were found in the NUP directory tree. Check that the selected file is a supported NUP container."
+                                    else "Indexed ${opened.files().size} files, including $candidates recognized layout or text files. Search any path to explore the rest."
                             } catch (error: Throwable) {
                                 status = "Layout scan failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
                             } finally { isWorking = false }
@@ -296,13 +276,19 @@ private fun NupManagerScreen() {
                     },
                     enabled = nupFileUri != null && !isWorking,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
-                ) { Text(if (layoutEntries.isEmpty()) "Explore RomFS / Layout" else "Rescan Layout (${layoutEntries.size})") }
+                ) { Text(if (layoutEntries.isEmpty()) "Explore all NUP files" else "Rescan files (${layoutEntries.size})") }
                 if (layoutEntries.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search paths, dialog, text, menu") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search path, folder, or filename (e.g. romfs/Layout)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    val shown = layoutEntries.filter { layoutQuery.isBlank() || it.path.contains(layoutQuery, true) }
-                    Text("Selected ${selectedLayoutPaths.size} / ${layoutEntries.size}", color = Color(0xFFD1D7F5), fontSize = 12.sp)
+                    val matches = layoutEntries.filter { layoutQuery.isBlank() || it.path.contains(layoutQuery, true) }
+                    val shown = matches.take(500)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${matches.size} files • ${selectedLayoutPaths.size} selected", color = Color(0xFFD1D7F5), fontSize = 12.sp, modifier = Modifier.weight(1f).align(Alignment.CenterVertically))
+                        TextButton(onClick = { selectedLayoutPaths = selectedLayoutPaths + matches.map { it.path } }) { Text("Select matches") }
+                        TextButton(onClick = { selectedLayoutPaths = emptySet() }) { Text("Clear") }
+                    }
+                    if (matches.size > shown.size) Text("Showing first 500 matches. Narrow the search to select a specific folder or file set.", color = Color(0xFFFFD180), fontSize = 11.sp)
                     Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         shown.forEach { entry ->
                             val checked = selectedLayoutPaths.contains(entry.path)
@@ -311,15 +297,35 @@ private fun NupManagerScreen() {
                                     Checkbox(checked = checked, onCheckedChange = { on -> selectedLayoutPaths = if (on) selectedLayoutPaths + entry.path else selectedLayoutPaths - entry.path })
                                     Column(Modifier.weight(1f)) {
                                         Text(entry.path, color = Color.White, fontSize = 12.sp)
-                                        Text("${entry.type} • ${formatBytes(entry.size)} • ${if (entry.priority == 0) "dialog/text priority" else "UI"}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
+                                        Text("${entry.type} • ${formatBytes(entry.size)} • ${if (entry.name.endsWith(".sarc.zs", true)) "compressed SARC archive" else if (entry.priority == 0) "dialog/text priority" else "file"}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
                                     }
-                                    TextButton(onClick = { scope.launch { preview = withContext(Dispatchers.IO) { LayoutAnalyzers.analyze(entry.type, layoutSession!!.read(entry)) } } }) { Text("Preview") }
+                                    if (entry.type != "Other") TextButton(onClick = { scope.launch { preview = withContext(Dispatchers.IO) { LayoutAnalyzers.analyze(entry.type, layoutSession!!.read(entry)) } } }) { Text("Preview") }
                                 }
                             }
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Button(onClick = { if (selectedLayoutPaths.isNotEmpty()) createRtlPackage.launch("Export RTL Analysis Package.zip") }, enabled = selectedLayoutPaths.isNotEmpty() && !isWorking, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))) { Text("Export RTL Analysis Package", color = Color(0xFF09251D), fontWeight = FontWeight.Bold) }
+                    Button(onClick = {
+                        val session = layoutSession
+                        val destination = extractFolderUri
+                        if (session == null) return@Button
+                        if (destination == null) {
+                            status = "Choose an output folder in the Extract NUP section first."
+                        } else {
+                            isWorking = true
+                            scope.launch {
+                                try {
+                                    val result = withContext(Dispatchers.IO) {
+                                        extractSelectedFiles(context, session, layoutEntries.filter { selectedLayoutPaths.contains(it.path) }, destination)
+                                    }
+                                    status = "Extracted ${result.second} selected files to ${result.first}."
+                                    Toast.makeText(context, "Selected files extracted", Toast.LENGTH_LONG).show()
+                                } catch (error: Throwable) {
+                                    status = "Selected extraction failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
+                                } finally { isWorking = false }
+                            }
+                        }
+                    }, enabled = selectedLayoutPaths.isNotEmpty() && !isWorking, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))) { Text("Extract selected files / folder contents", color = Color(0xFF09251D), fontWeight = FontWeight.Bold) }
                 }
             }
             preview?.let { result ->
