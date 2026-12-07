@@ -11,6 +11,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -27,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -76,11 +79,24 @@ private fun NupManagerScreen() {
     var progressText by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var layoutSession by remember { mutableStateOf<LayoutArchiveSession?>(null) }
-    var layoutEntries by remember { mutableStateOf<List<LayoutArchiveSession.ArchiveEntry>>(emptyList()) }
-    var selectedLayoutPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var layoutEntries by remember { mutableStateOf<List<LayoutArchiveSession.ArchiveEntry>>(emptyList(), referentialEqualityPolicy()) }
+    var selectedLayoutPaths by remember { mutableStateOf<Set<String>>(emptySet(), referentialEqualityPolicy()) }
     var layoutQuery by remember { mutableStateOf("") }
+    var filteredLayoutQuery by remember { mutableStateOf("") }
+    var layoutMatches by remember { mutableStateOf(emptyList<LayoutArchiveSession.ArchiveEntry>(), referentialEqualityPolicy()) }
     var preview by remember { mutableStateOf<AnalysisResult?>(null) }
     var activePage by remember { mutableStateOf(0) }
+
+    LaunchedEffect(layoutQuery) {
+        delay(180L)
+        filteredLayoutQuery = layoutQuery
+    }
+
+    LaunchedEffect(layoutEntries, filteredLayoutQuery) {
+        layoutMatches = withContext(Dispatchers.Default) {
+            layoutEntries.filter { filteredLayoutQuery.isBlank() || it.path.contains(filteredLayoutQuery, true) }
+        }
+    }
 
     DisposableEffect(layoutSession) {
         val ownedSession = layoutSession
@@ -101,11 +117,16 @@ private fun NupManagerScreen() {
         status = "Reading the NUP index directly (no full-file cache copy)…"
         scope.launch {
             try {
-                val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, uri) }
+                val (opened, files) = withContext(Dispatchers.IO) {
+                    val session = LayoutArchiveSession.open(context, uri)
+                    session to session.files()
+                }
                 layoutSession = opened
-                val files = opened.files()
+                val initialSelection = withContext(Dispatchers.Default) {
+                    files.asSequence().filter { it.type != "Other" }.map { it.path }.toSet()
+                }
                 layoutEntries = files
-                selectedLayoutPaths = files.filter { it.type != "Other" }.map { it.path }.toSet()
+                selectedLayoutPaths = initialSelection
                 status = if (files.isEmpty()) "NUP header and index are valid, but the directory tree contains no files."
                     else "Ready to browse ${files.size} indexed files. Large nested SARC archives open only when tapped."
             } catch (error: Throwable) {
@@ -348,20 +369,27 @@ private fun NupManagerScreen() {
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search path, folder, or filename (e.g. romfs/Layout)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
-                    val matches = layoutEntries.filter { layoutQuery.isBlank() || it.path.contains(layoutQuery, true) }
+                    val matches = layoutMatches
                     val shown = matches.take(500)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("${matches.size} files • ${selectedLayoutPaths.size} selected", color = Color(0xFFD1D7F5), fontSize = 12.sp, modifier = Modifier.weight(1f).align(Alignment.CenterVertically))
-                        TextButton(onClick = { selectedLayoutPaths = selectedLayoutPaths + matches.map { it.path } }) { Text("Select matches") }
-                        TextButton(onClick = { selectedLayoutPaths = emptySet() }) { Text("Clear") }
+                        TextButton(enabled = !isWorking, onClick = {
+                            val currentSelection = selectedLayoutPaths
+                            scope.launch {
+                                selectedLayoutPaths = withContext(Dispatchers.Default) {
+                                    currentSelection + matches.map { it.path }
+                                }
+                            }
+                        }) { Text("Select matches") }
+                        TextButton(enabled = !isWorking, onClick = { selectedLayoutPaths = emptySet() }) { Text("Clear") }
                     }
                     if (matches.size > shown.size) Text("Showing first 500 matches. Narrow the search to select a specific folder or file set.", color = Color(0xFFFFD180), fontSize = 11.sp)
-                    Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        shown.forEach { entry ->
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(shown) { entry ->
                             val checked = selectedLayoutPaths.contains(entry.path)
                             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = checked, onCheckedChange = { on -> selectedLayoutPaths = if (on) selectedLayoutPaths + entry.path else selectedLayoutPaths - entry.path })
+                                    Checkbox(checked = checked, enabled = !isWorking, onCheckedChange = { on -> selectedLayoutPaths = if (on) selectedLayoutPaths + entry.path else selectedLayoutPaths - entry.path })
                                     Column(Modifier.weight(1f)) {
                                         Text(entry.path, color = Color.White, fontSize = 12.sp)
                                         Text("${entry.type} • ${formatBytes(entry.size)} • ${if (entry.name.endsWith(".sarc.zs", true)) "compressed SARC archive" else if (entry.priority == 0) "dialog/text priority" else "file"}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
@@ -372,9 +400,18 @@ private fun NupManagerScreen() {
                                         progressText = "Opening ${entry.name}…"
                                         scope.launch {
                                             try {
-                                                val children = withContext(Dispatchers.IO) { session.expandArchive(entry) }
-                                                layoutEntries = session.files()
-                                                selectedLayoutPaths = selectedLayoutPaths + children.filter { it.type != "Other" }.map { it.path }
+                                                val currentSelection = selectedLayoutPaths
+                                                val expandedResult = withContext(Dispatchers.IO) {
+                                                    val expanded = session.expandArchive(entry)
+                                                    Triple(
+                                                        expanded,
+                                                        session.files(),
+                                                        currentSelection + expanded.filter { it.type != "Other" }.map { it.path }
+                                                    )
+                                                }
+                                                val children = expandedResult.first
+                                                layoutEntries = expandedResult.second
+                                                selectedLayoutPaths = expandedResult.third
                                                 status = "Browsed ${entry.name}: ${children.size} files found. Select any files to extract."
                                             } catch (error: Throwable) {
                                                 status = "Cannot browse ${entry.name}: ${error.localizedMessage ?: error.message ?: "Invalid archive"}"
@@ -401,13 +438,20 @@ private fun NupManagerScreen() {
                             progress = 0f
                             progressText = "Preparing selected-file extraction…"
                             scope.launch {
+                                var lastProgressAt = 0L
+                                var lastProgressFile = 0
                                 try {
                                     val result = withContext(Dispatchers.IO) {
                                         extractSelectedFiles(context, session, layoutEntries.filter { selectedLayoutPaths.contains(it.path) }, destination) { current, total, path ->
-                                            val fraction = if (total > 0) current.toFloat() / total else 0f
-                                            scope.launch(Dispatchers.Main) {
-                                                progress = fraction
-                                                progressText = "Extracting selection ($current / $total): $path"
+                                            val now = android.os.SystemClock.elapsedRealtime()
+                                            if (current == total || current - lastProgressFile >= 128 || now - lastProgressAt >= 250L) {
+                                                lastProgressAt = now
+                                                lastProgressFile = current
+                                                val fraction = if (total > 0) current.toFloat() / total else 0f
+                                                scope.launch(Dispatchers.Main) {
+                                                    progress = fraction
+                                                    progressText = "Extracting selection ($current / $total): $path"
+                                                }
                                             }
                                         }
                                     }
