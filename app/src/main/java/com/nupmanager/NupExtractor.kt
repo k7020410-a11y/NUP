@@ -18,6 +18,11 @@ import java.util.Locale
 class NupExtractor(private val context: Context) {
     data class Result(val outputFolderName: String, val extractedFiles: Int, val extractedBytes: Long)
 
+    // One extraction runs on one IO worker. Reusing these objects avoids creating
+    // 128 KiB buffers and MessageDigest providers tens of thousands of times.
+    private val ioBuffer = ThreadLocal.withInitial { ByteArray(128 * 1024) }
+    private val fileDigest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
     private data class Directory(val name: String, val firstChild: Int, val childCount: Int)
     private data class FileEntry(
         val name: String,
@@ -358,18 +363,25 @@ class NupExtractor(private val context: Context) {
             throw NupFormatException("Invalid or cyclic NUP directory tree")
         }
         val dir = directories[dirIndex]
+        val namesInDirectory = HashSet<String>(dir.childCount)
         try {
             for (slot in dir.firstChild until dir.firstChild + dir.childCount) {
                 val nodeId = children[slot].toLong() and 0xffffffffL
                 if (nodeId < directories.size) {
                     val childDir = directories[nodeId.toInt()]
                     validateComponent(childDir.name)
+                    if (!namesInDirectory.add(childDir.name)) {
+                        throw NupFormatException("Duplicate child name in directory: ${childDir.name}")
+                    }
                     val childOutput = createDirectoryExclusive(parent, childDir.name)
                     walkDirectory(raf, nodeId.toInt(), childOutput, directories, files, children,
                         activeDirectories, depth + 1, totalFiles, estimatedBytes, onFile)
                 } else {
                     val fileIndex = (nodeId - directories.size).toInt()
                     val entry = files.getOrNull(fileIndex) ?: throw NupFormatException("Invalid NUP file node")
+                    if (!namesInDirectory.add(entry.name)) {
+                        throw NupFormatException("Duplicate child name in directory: ${entry.name}")
+                    }
                     val output = parent.createFile("application/octet-stream", entry.name)
                         ?: throw NupFormatException("Cannot create output file: ${entry.name}")
                     try {
@@ -395,8 +407,9 @@ class NupExtractor(private val context: Context) {
     }
 
     private fun writeAndVerify(raf: RandomAccessFile, entry: FileEntry, output: java.io.OutputStream) {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(128 * 1024)
+        val digest = fileDigest.get()
+        digest.reset()
+        val buffer = ioBuffer.get()
         var written = 0L
         if (entry.size > 0) {
             raf.seek(entry.extentOffset)
@@ -445,10 +458,9 @@ class NupExtractor(private val context: Context) {
 
     private fun createDirectoryExclusive(parent: DocumentFile, name: String): DocumentFile {
         validateComponent(name)
-        val existing = parent.findFile(name)
-        if (existing != null) {
-            throw NupFormatException("Duplicate or conflicting output path: $name")
-        }
+        // The extraction root is created fresh and every directory is created
+        // once from the validated TOC. Avoiding findFile() removes one SAF
+        // provider query for every directory in large archives.
         return parent.createDirectory(name) ?: throw NupFormatException("Cannot create output folder: $name")
     }
 

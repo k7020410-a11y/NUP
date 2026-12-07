@@ -109,12 +109,19 @@ private fun NupManagerScreen() {
                         val inputDir = DocumentFile.fromTreeUri(context, folderUri)
                             ?: throw IllegalArgumentException("Cannot open the selected source folder")
                         val temp = File(context.cacheDir, "nup-pack-${UUID.randomUUID()}.nup")
+                        var lastUiUpdateAt = 0L
+                        var lastUiUpdateFile = 0
                         try {
                             NupPacker().pack(context, inputDir, temp) { current, total, fileName ->
-                                val fraction = if (total > 0) current.toFloat() / total else 0f
-                                scope.launch(Dispatchers.Main) {
-                                    progress = fraction
-                                    progressText = "Packing ($current / $total): $fileName"
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (current == total || current - lastUiUpdateFile >= 128 || now - lastUiUpdateAt >= 250L) {
+                                    lastUiUpdateAt = now
+                                    lastUiUpdateFile = current
+                                    val fraction = if (total > 0) current.toFloat() / total else 0f
+                                    scope.launch(Dispatchers.Main) {
+                                        progress = fraction
+                                        progressText = "Packing ($current / $total): $fileName"
+                                    }
                                 }
                             }
                             context.contentResolver.openOutputStream(uri, "w")?.buffered()?.use { output ->
@@ -207,12 +214,19 @@ private fun NupManagerScreen() {
                             progressText = "Reading NUP container..."
                             status = "Extraction started. Keep the app open."
                             try {
+                                var lastUiUpdateAt = 0L
+                                var lastUiUpdateFile = 0
                                 val result = withContext(Dispatchers.IO) {
                                     NupExtractor(context).extract(archiveUri, destinationUri) { current, total, fileName ->
-                                        val fraction = if (total > 0) current.toFloat() / total else 0f
-                                        scope.launch(Dispatchers.Main) {
-                                            progress = fraction
-                                            progressText = "Extracting ($current / $total): $fileName"
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (current == total || current - lastUiUpdateFile >= 128 || now - lastUiUpdateAt >= 250L) {
+                                            lastUiUpdateAt = now
+                                            lastUiUpdateFile = current
+                                            val fraction = if (total > 0) current.toFloat() / total else 0f
+                                            scope.launch(Dispatchers.Main) {
+                                                progress = fraction
+                                                progressText = "Extracting ($current / $total): $fileName"
+                                            }
                                         }
                                     }
                                 }
