@@ -4,10 +4,11 @@ import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.github.luben.zstd.ZstdInputStream
+import java.io.FileInputStream
 import java.io.InputStream
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -32,20 +33,21 @@ class NupExtractor(private val context: Context) {
     private data class PackageEntry(val rootDir: Int, val kind: Int, val titleId: Long, val version: Int)
 
     private class BoundedRandomAccessInputStream(
-        private val file: RandomAccessFile,
+        private val file: FileChannel,
         length: Long
     ) : InputStream() {
         private var remaining = length
         override fun read(): Int {
             if (remaining <= 0) return -1
-            val value = file.read()
-            if (value < 0) throw NupFormatException("Unexpected end of NUP extent")
+            val one = ByteBuffer.allocate(1)
+            val count = file.read(one)
+            if (count < 0) throw NupFormatException("Unexpected end of NUP extent")
             remaining--
-            return value
+            return one.array()[0].toInt() and 255
         }
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (remaining <= 0) return -1
-            val count = file.read(buffer, offset, minOf(length.toLong(), remaining).toInt())
+            val count = file.read(ByteBuffer.wrap(buffer, offset, minOf(length.toLong(), remaining).toInt()))
             if (count < 0) throw NupFormatException("Unexpected end of NUP extent")
             remaining -= count
             return count
@@ -62,8 +64,9 @@ class NupExtractor(private val context: Context) {
     ): Result {
         val descriptor = context.contentResolver.openFileDescriptor(sourceUri, "r")
             ?: throw NupFormatException("Cannot open the selected NUP file")
-        val raf = try { RandomAccessFile(descriptor.fileDescriptor, "r") }
+        val sourceInput = try { FileInputStream(descriptor.fileDescriptor) }
             catch (error: Throwable) { descriptor.close(); throw NupFormatException("The selected storage provider does not support direct random access") }
+        val raf = sourceInput.channel
         try {
             val destination = DocumentFile.fromTreeUri(context, destinationTreeUri)
                 ?: throw NupFormatException("Cannot open the selected destination folder")
@@ -125,7 +128,9 @@ class NupExtractor(private val context: Context) {
                 }
                 return Result(outputRoot.name ?: "${baseName}_extracted", completed, extractedBytes)
         } finally {
-            try { raf.close() } finally { descriptor.close() }
+            try { raf.close() } finally {
+                try { sourceInput.close() } finally { descriptor.close() }
+            }
         }
     }
 
@@ -139,13 +144,20 @@ class NupExtractor(private val context: Context) {
         return false
     }
 
+    private fun readFully(channel: FileChannel, bytes: ByteArray) {
+        val buffer = ByteBuffer.wrap(bytes)
+        while (buffer.hasRemaining()) {
+            if (channel.read(buffer) < 0) throw NupFormatException("Unexpected end of NUP file")
+        }
+    }
+
     /** Parsed tuple: directories, files, packages, child node ids. */
-    private fun parse(raf: RandomAccessFile): Quad<List<Directory>, List<FileEntry>, List<PackageEntry>, IntArray> {
-        val actualLength = raf.length()
+    private fun parse(raf: FileChannel): Quad<List<Directory>, List<FileEntry>, List<PackageEntry>, IntArray> {
+        val actualLength = raf.size()
         if (actualLength < 0x80) throw NupFormatException("File is too short to be a NUP container")
-        raf.seek(0)
+        raf.position(0)
         val headerBytes = ByteArray(0x80)
-        raf.readFully(headerBytes)
+        readFully(raf, headerBytes)
         val h = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN)
         val magic = ByteArray(4).also(h::get)
         if (!magic.contentEquals(byteArrayOf('N'.code.toByte(), 'U'.code.toByte(), 'P'.code.toByte(), 1))) {
@@ -175,9 +187,9 @@ class NupExtractor(private val context: Context) {
         if (blobOffset % 16L != 0L) {
             throw NupFormatException("NUP blob offset is not 16-byte aligned")
         }
-        raf.seek(tocOffset)
+        raf.position(tocOffset)
         val toc = ByteArray(tocSize.toInt())
-        raf.readFully(toc)
+        readFully(raf, toc)
         if (!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(toc), expectedTocHash)) {
             throw NupFormatException("NUP table-of-contents SHA-256 verification failed")
         }
@@ -299,7 +311,7 @@ class NupExtractor(private val context: Context) {
     }
 
     private fun walkDirectory(
-        raf: RandomAccessFile,
+        raf: FileChannel,
         dirIndex: Int,
         parent: DocumentFile,
         directories: List<Directory>,
@@ -359,13 +371,13 @@ class NupExtractor(private val context: Context) {
         }
     }
 
-    private fun writeAndVerify(raf: RandomAccessFile, entry: FileEntry, output: java.io.OutputStream) {
+    private fun writeAndVerify(raf: FileChannel, entry: FileEntry, output: java.io.OutputStream) {
         val digest = fileDigest.get()
         digest.reset()
         val buffer = ioBuffer.get()
         var written = 0L
         if (entry.size > 0) {
-            raf.seek(entry.extentOffset)
+            raf.position(entry.extentOffset)
             val bounded = BoundedRandomAccessInputStream(raf, entry.extentSize)
             val decoded: InputStream = if (entry.codec == 1) ZstdInputStream(bounded) else bounded
             decoded.use { input ->

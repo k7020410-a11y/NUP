@@ -5,10 +5,11 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.documentfile.provider.DocumentFile
 import com.github.luben.zstd.ZstdInputStream
+import java.io.FileInputStream
 import java.io.InputStream
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.min
@@ -18,10 +19,17 @@ private fun i64(b: ByteArray, p: Int): Long = ByteBuffer.wrap(b, p, 8).order(Byt
 private fun u16(b: ByteArray, p: Int): Int = ByteBuffer.wrap(b, p, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xffff
 private fun f32(b: ByteArray, p: Int): Float = ByteBuffer.wrap(b, p, 4).order(ByteOrder.LITTLE_ENDIAN).float
 private fun ascii(b: ByteArray, p: Int, n: Int): String = b.copyOfRange(p, min(p + n, b.size)).takeWhile { it.toInt() != 0 }.toByteArray().toString(Charsets.US_ASCII)
+private fun FileChannel.readFully(bytes: ByteArray) {
+    val buffer = ByteBuffer.wrap(bytes)
+    while (buffer.hasRemaining()) {
+        if (read(buffer) < 0) throw IllegalArgumentException("Unexpected end of NUP file")
+    }
+}
 
 class LayoutArchiveSession private constructor(
     private val descriptor: ParcelFileDescriptor,
-    private val source: RandomAccessFile,
+    private val sourceInput: FileInputStream,
+    private val source: FileChannel,
     initialEntries: List<ArchiveEntry>
 ) {
     private val entries = initialEntries.toMutableList()
@@ -66,7 +74,7 @@ class LayoutArchiveSession private constructor(
             output.write(it, entry.dataStart, entry.dataEnd - entry.dataStart)
             return
         }
-        source.seek(entry.extentOffset)
+        source.position(entry.extentOffset)
         val bounded = BoundedSourceInputStream(source, entry.extentSize)
         val decoded: InputStream = if (entry.codec == 1) ZstdInputStream(bounded) else bounded
         val digest = MessageDigest.getInstance("SHA-256")
@@ -102,21 +110,24 @@ class LayoutArchiveSession private constructor(
     }
 
     fun close() {
-        try { source.close() } finally { descriptor.close() }
+        try { source.close() } finally {
+            try { sourceInput.close() } finally { descriptor.close() }
+        }
     }
 
-    private class BoundedSourceInputStream(private val file: RandomAccessFile, length: Long) : InputStream() {
+    private class BoundedSourceInputStream(private val file: FileChannel, length: Long) : InputStream() {
         private var remaining = length
         override fun read(): Int {
             if (remaining <= 0) return -1
-            val value = file.read()
-            if (value < 0) throw IllegalArgumentException("Unexpected end of NUP extent")
+            val one = ByteBuffer.allocate(1)
+            val count = file.read(one)
+            if (count < 0) throw IllegalArgumentException("Unexpected end of NUP extent")
             remaining--
-            return value
+            return one.array()[0].toInt() and 255
         }
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (remaining <= 0) return -1
-            val count = file.read(buffer, offset, min(length.toLong(), remaining).toInt())
+            val count = file.read(ByteBuffer.wrap(buffer, offset, min(length.toLong(), remaining).toInt()))
             if (count < 0) throw IllegalArgumentException("Unexpected end of NUP extent")
             remaining -= count
             return count
@@ -132,23 +143,28 @@ class LayoutArchiveSession private constructor(
         fun open(context: Context, uri: Uri): LayoutArchiveSession {
             val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
                 ?: error("Cannot open NUP")
-            val source = try { RandomAccessFile(descriptor.fileDescriptor, "r") }
+            val sourceInput = try { FileInputStream(descriptor.fileDescriptor) }
                 catch (error: Throwable) {
                     descriptor.close()
                     throw IllegalArgumentException("This storage provider does not support direct random access. Move the NUP to device storage and retry.", error)
                 }
+            val source = sourceInput.channel
             try {
-                return parse(descriptor, source)
+                source.position(0)
+                source.size()
+                return parse(descriptor, sourceInput, source)
             } catch (error: Throwable) {
-                try { source.close() } finally { descriptor.close() }
+                try { source.close() } finally {
+                    try { sourceInput.close() } finally { descriptor.close() }
+                }
                 throw error
             }
         }
 
-        private fun parse(descriptor: ParcelFileDescriptor, source: RandomAccessFile): LayoutArchiveSession {
-            if (source.length() < 0x80) error("NUP is too short")
+        private fun parse(descriptor: ParcelFileDescriptor, sourceInput: FileInputStream, source: FileChannel): LayoutArchiveSession {
+            if (source.size() < 0x80) error("NUP is too short")
             val h = ByteArray(0x80)
-            source.seek(0)
+            source.position(0)
             source.readFully(h)
             require(ascii(h, 0, 4) == "NUP\u0001") { "Invalid NUP magic" }
             val headerSize = u16(h, 4)
@@ -161,10 +177,10 @@ class LayoutArchiveSession private constructor(
             val packageCount = u32(h, 72)
             val flags = ByteBuffer.wrap(h, 76, 4).order(ByteOrder.LITTLE_ENDIAN).int
             require(headerSize >= 0x80 && headerVersion >= 1 && tocOffset == headerSize.toLong() && flags == 0) { "Unsupported NUP header" }
-            require(declared == source.length() && tocSize in 48..(256L * 1024L * 1024L) && tocOffset >= 0 && tocOffset <= source.length() - tocSize) { "Invalid NUP bounds" }
+            require(declared == source.size() && tocSize in 48..(256L * 1024L * 1024L) && tocOffset >= 0 && tocOffset <= source.size() - tocSize) { "Invalid NUP bounds" }
             require(blobOffset >= tocOffset + tocSize && blobOffset % 16L == 0L) { "Invalid NUP blob offset" }
             require(packageCount in 1..10_000) { "Invalid NUP package count" }
-            source.seek(tocOffset)
+            source.position(tocOffset)
             val toc = ByteArray(tocSize.toInt())
             source.readFully(toc)
             require(MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(toc), expectedTocHash)) { "NUP table-of-contents SHA-256 verification failed" }
@@ -226,7 +242,7 @@ class LayoutArchiveSession private constructor(
                         require(file.size >= 0 && file.codec in 0..1 &&
                             (if (file.size == 0L) file.off == 0L && file.extent == 0L && file.codec == 0
                             else file.off >= blobOffset && file.off % 16L == 0L && file.extent > 0 &&
-                                file.off <= source.length() - file.extent && (file.codec != 0 || file.size == file.extent))) {
+                                file.off <= source.size() - file.extent && (file.codec != 0 || file.size == file.extent))) {
                             "Invalid NUP file extent"
                         }
                         require(file.name.isNotBlank() && file.name != "." && file.name != ".." && !file.name.contains('/') &&
@@ -244,7 +260,7 @@ class LayoutArchiveSession private constructor(
             }
             val entries = result.distinctBy { it.path }
                 .sortedWith(compareBy<ArchiveEntry> { it.priority }.thenBy { it.path.lowercase(Locale.ROOT) })
-            return LayoutArchiveSession(descriptor, source, entries)
+            return LayoutArchiveSession(descriptor, sourceInput, source, entries)
         }
 
         private fun parseSarc(data: ByteArray, prefix: String): List<ArchiveEntry> {
