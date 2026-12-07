@@ -76,6 +76,7 @@ private fun NupManagerScreen() {
     var selectedLayoutPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var layoutQuery by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<AnalysisResult?>(null) }
+    var activePage by remember { mutableStateOf(0) }
 
     val selectPackFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -91,7 +92,28 @@ private fun NupManagerScreen() {
             catch (_: SecurityException) { }
             nupFileUri = uri
             nupFileName = DocumentFile.fromSingleUri(context, uri)?.name ?: "Selected NUP"
-            status = "NUP file selected."
+            activePage = 1
+            layoutEntries = emptyList()
+            selectedLayoutPaths = emptySet()
+            layoutQuery = ""
+            preview = null
+            isWorking = true
+            status = "Reading NUP file and building the file index…"
+            scope.launch {
+                try {
+                    val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, uri) }
+                    layoutSession?.close()
+                    layoutSession = opened
+                    layoutEntries = opened.files()
+                    selectedLayoutPaths = opened.files().filter { it.type != "Other" }.map { it.path }.toSet()
+                    val candidates = opened.files().count { it.type != "Other" }
+                    status = if (opened.files().isEmpty())
+                        "NUP opened, but the index is empty. Verify that the selected file is a supported NUP and try Rescan."
+                    else "Ready: ${opened.files().size} files indexed ($candidates layout/text files recognized). Search a path or filename."
+                } catch (error: Throwable) {
+                    status = "Cannot open this NUP: ${error.localizedMessage ?: error.message ?: "Unknown format or read error"}"
+                } finally { isWorking = false }
+            }
         }
     }
     val selectExtractFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -152,15 +174,26 @@ private fun NupManagerScreen() {
         }
     }
 
+    Scaffold(
+        bottomBar = {
+            NavigationBar(containerColor = Color(0xFF171D33)) {
+                NavigationBarItem(selected = activePage == 0, onClick = { activePage = 0 },
+                    icon = { Text("⌂", fontSize = 20.sp) }, label = { Text("Home") })
+                NavigationBarItem(selected = activePage == 1, onClick = { activePage = 1 },
+                    icon = { Text("▤", fontSize = 20.sp) }, label = { Text("Explorer") })
+            }
+        },
+        containerColor = Color(0xFF101426)
+    ) { contentPadding ->
     Box(
-        modifier = Modifier
-            .fillMaxSize()
+        modifier = Modifier.fillMaxSize().padding(contentPadding)
             .background(Brush.verticalGradient(listOf(Color(0xFF101426), Color(0xFF1D2340))))
     ) {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (activePage == 0) {
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)),
@@ -253,8 +286,20 @@ private fun NupManagerScreen() {
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8490FF))
                 ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
             }
+            }
 
+            if (activePage == 1) {
             SectionCard(title = "NUP FILE EXPLORER", subtitle = "Browse files inside NUP and SARC.ZS archives, then extract any selection to your chosen destination folder") {
+                OutlinedButton(onClick = { if (!isWorking) selectNupFile.launch(arrayOf("*/*")) }, enabled = !isWorking,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)) {
+                    Text(nupFileName?.let { "Open another NUP: $it" } ?: "Choose NUP file to explore", maxLines = 1)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { if (!isWorking) selectExtractFolder.launch(null) }, enabled = !isWorking,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)) {
+                    Text(extractFolderName?.let { "Output folder: $it" } ?: "Choose extraction folder", maxLines = 1)
+                }
+                Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
                         val archiveUri = nupFileUri ?: return@OutlinedButton
@@ -267,8 +312,8 @@ private fun NupManagerScreen() {
                                 layoutEntries = opened.files()
                                 selectedLayoutPaths = opened.files().filter { it.type != "Other" }.map { it.path }.toSet()
                                 val candidates = opened.files().count { it.type != "Other" }
-                                status = if (opened.files().isEmpty()) "No files were found in the NUP directory tree. Check that the selected file is a supported NUP container."
-                                    else "Indexed ${opened.files().size} files, including $candidates recognized layout or text files. Search any path to explore the rest."
+                                status = if (opened.files().isEmpty()) "The NUP directory index is empty. Confirm the selected file format, then try opening it again."
+                                    else "Ready: ${opened.files().size} files indexed ($candidates layout/text files recognized). Search any path to explore the rest."
                             } catch (error: Throwable) {
                                 status = "Layout scan failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
                             } finally { isWorking = false }
@@ -277,6 +322,10 @@ private fun NupManagerScreen() {
                     enabled = nupFileUri != null && !isWorking,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
                 ) { Text(if (layoutEntries.isEmpty()) "Explore all NUP files" else "Rescan files (${layoutEntries.size})") }
+                if (layoutEntries.isEmpty() && !isWorking) {
+                    Text(if (nupFileUri == null) "Choose a NUP file above. The file tree will load automatically."
+                        else "No files are indexed. Use Rescan, or choose a different NUP file.", color = Color(0xFFFFD180), fontSize = 13.sp)
+                }
                 if (layoutEntries.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search path, folder, or filename (e.g. romfs/Layout)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -336,6 +385,7 @@ private fun NupManagerScreen() {
                     result.messages.take(20).forEach { Text("${it.first}: ${it.second}", color = Color.White, fontSize = 12.sp) }
                 }
             }
+            }
 
             if (isWorking) {
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)), modifier = Modifier.fillMaxWidth()) {
@@ -355,6 +405,7 @@ private fun NupManagerScreen() {
             Text("Uses Android's system picker. No broad storage permission is required.", fontSize = 11.sp,
                 color = Color(0xFFAEB7D5), textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp))
         }
+    }
     }
 }
 

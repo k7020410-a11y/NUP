@@ -53,12 +53,26 @@ class LayoutArchiveSession private constructor(private val temp: File, private v
                 require(declared == raf.length() && tocSize in 48..Int.MAX_VALUE && tocOffset >= 0 && tocOffset + tocSize <= raf.length()) { "Invalid NUP bounds" }
                 require(blobOffset >= tocOffset + tocSize && blobOffset % 16L == 0L) { "Invalid NUP blob offset" }
                 raf.seek(tocOffset); val toc = ByteArray(tocSize.toInt()); raf.readFully(toc)
-                val packages = u32(toc, 4).toInt(); val dirs = u32(toc, 12).toInt(); val files = u32(toc, 20).toInt(); val poolAt = i64(toc, 28).toInt(); val poolSize = i64(toc, 36).toInt()
-                val dirAt = 48 + packages * 0x40; val fileAt = dirAt + dirs * 0x18; val childAt = fileAt + files * 0x50
+                val packagesLong = u32(toc, 4)
+                val dirsLong = i64(toc, 8)
+                val filesLong = i64(toc, 16)
+                val poolAtLong = i64(toc, 24)
+                val poolSizeLong = i64(toc, 32)
+                require(packagesLong in 1..10_000 && dirsLong in 1..1_000_000 && filesLong in 0..1_000_000 &&
+                    poolAtLong >= 48 && poolAtLong <= toc.size && poolSizeLong >= 0 && poolSizeLong <= toc.size - poolAtLong) { "Invalid NUP table-of-contents fields" }
+                val packages = packagesLong.toInt(); val dirs = dirsLong.toInt(); val files = filesLong.toInt()
+                val poolAt = poolAtLong.toInt(); val poolSize = poolSizeLong.toInt()
+                val dirAtLong = 48L + packagesLong * 0x40L
+                val fileAtLong = dirAtLong + dirsLong * 0x18L
+                val childAtLong = fileAtLong + filesLong * 0x50L
+                require(childAtLong <= poolAtLong && dirAtLong <= Int.MAX_VALUE && fileAtLong <= Int.MAX_VALUE && childAtLong <= Int.MAX_VALUE) { "Truncated NUP records" }
+                val dirAt = dirAtLong.toInt(); val fileAt = fileAtLong.toInt(); val childAt = childAtLong.toInt()
                 val dirNames = Array(dirs) { i -> val p = dirAt + i * 0x18; utf8(toc, poolAt + u32(toc, p).toInt(), u32(toc, p + 4).toInt()) }
                 val dirFirst = IntArray(dirs) { i -> u32(toc, dirAt + i * 0x18 + 8).toInt() }
                 val dirCount = IntArray(dirs) { i -> u32(toc, dirAt + i * 0x18 + 12).toInt() }
-                val childTotal = dirCount.sum(); val children = IntArray(childTotal) { i -> u32(toc, childAt + i * 4).toInt() }
+                val childTotalLong = dirCount.fold(0L) { sum, count -> sum + count.toLong() }
+                require(dirCount.all { it >= 0 } && childTotalLong <= Int.MAX_VALUE && childAtLong + childTotalLong * 4L == poolAtLong) { "Invalid NUP children array" }
+                val childTotal = childTotalLong.toInt(); val children = IntArray(childTotal) { i -> u32(toc, childAt + i * 4).toInt() }
                 data class RawFile(val name: String, val size: Long, val off: Long, val extent: Long, val hash: ByteArray, val codec: Int)
                 val raw = Array(files) { i -> val p = fileAt + i * 0x50; RawFile(utf8(toc, poolAt + u32(toc, p).toInt(), u32(toc, p + 4).toInt()), i64(toc, p + 8), i64(toc, p + 16), i64(toc, p + 24), toc.copyOfRange(p + 32, p + 64), toc[p + 64].toInt() and 255) }
                 val result = ArrayList<ArchiveEntry>()
