@@ -67,6 +67,10 @@ private fun NupManagerScreen() {
     var nupFileName by remember { mutableStateOf<String?>(null) }
     var extractFolderUri by remember { mutableStateOf<Uri?>(null) }
     var extractFolderName by remember { mutableStateOf<String?>(null) }
+    var explorerNupUri by remember { mutableStateOf<Uri?>(null) }
+    var explorerNupName by remember { mutableStateOf<String?>(null) }
+    var explorerFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var explorerFolderName by remember { mutableStateOf<String?>(null) }
     var isWorking by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
@@ -77,6 +81,41 @@ private fun NupManagerScreen() {
     var layoutQuery by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<AnalysisResult?>(null) }
     var activePage by remember { mutableStateOf(0) }
+
+    DisposableEffect(layoutSession) {
+        val ownedSession = layoutSession
+        onDispose { ownedSession?.close() }
+    }
+
+    fun startExplorer(uri: Uri) {
+        explorerNupUri = uri
+        explorerNupName = DocumentFile.fromSingleUri(context, uri)?.name ?: "Selected NUP"
+        activePage = 1
+        layoutEntries = emptyList()
+        selectedLayoutPaths = emptySet()
+        layoutQuery = ""
+        preview = null
+        isWorking = true
+        progress = 0f
+        progressText = "Reading NUP index…"
+        status = "Reading the NUP index directly (no full-file cache copy)…"
+        scope.launch {
+            try {
+                val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, uri) }
+                layoutSession = opened
+                val files = opened.files()
+                layoutEntries = files
+                selectedLayoutPaths = files.filter { it.type != "Other" }.map { it.path }.toSet()
+                status = if (files.isEmpty()) "NUP header and index are valid, but the directory tree contains no files."
+                    else "Ready to browse ${files.size} indexed files. Large nested SARC archives open only when tapped."
+            } catch (error: Throwable) {
+                status = "Cannot index this NUP directly: ${error.localizedMessage ?: error.message ?: "Unknown format or storage-provider error"}"
+            } finally {
+                isWorking = false
+                progressText = ""
+            }
+        }
+    }
 
     val selectPackFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -92,28 +131,14 @@ private fun NupManagerScreen() {
             catch (_: SecurityException) { }
             nupFileUri = uri
             nupFileName = DocumentFile.fromSingleUri(context, uri)?.name ?: "Selected NUP"
-            activePage = 1
-            layoutEntries = emptyList()
-            selectedLayoutPaths = emptySet()
-            layoutQuery = ""
-            preview = null
-            isWorking = true
-            status = "Reading NUP file and building the file index…"
-            scope.launch {
-                try {
-                    val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, uri) }
-                    layoutSession?.close()
-                    layoutSession = opened
-                    layoutEntries = opened.files()
-                    selectedLayoutPaths = opened.files().filter { it.type != "Other" }.map { it.path }.toSet()
-                    val candidates = opened.files().count { it.type != "Other" }
-                    status = if (opened.files().isEmpty())
-                        "NUP opened, but the index is empty. Verify that the selected file is a supported NUP and try Rescan."
-                    else "Ready: ${opened.files().size} files indexed ($candidates layout/text files recognized). Search a path or filename."
-                } catch (error: Throwable) {
-                    status = "Cannot open this NUP: ${error.localizedMessage ?: error.message ?: "Unknown format or read error"}"
-                } finally { isWorking = false }
-            }
+            status = "NUP selected for full extraction. Choose its destination and tap Extract NUP."
+        }
+    }
+    val selectExplorerNup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            catch (_: SecurityException) { }
+            startExplorer(uri)
         }
     }
     val selectExtractFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -122,6 +147,14 @@ private fun NupManagerScreen() {
             extractFolderUri = uri
             extractFolderName = DocumentFile.fromTreeUri(context, uri)?.name ?: "Selected folder"
             status = "Extraction destination selected."
+        }
+    }
+    val selectExplorerFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            persistTreePermission(context, uri, write = true)
+            explorerFolderUri = uri
+            explorerFolderName = DocumentFile.fromTreeUri(context, uri)?.name ?: "Selected folder"
+            status = "Explorer output folder selected. Extraction starts only when you tap Extract selected files."
         }
     }
     val createNupFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -290,40 +323,25 @@ private fun NupManagerScreen() {
 
             if (activePage == 1) {
             SectionCard(title = "NUP FILE EXPLORER", subtitle = "Browse files inside NUP and SARC.ZS archives, then extract any selection to your chosen destination folder") {
-                OutlinedButton(onClick = { if (!isWorking) selectNupFile.launch(arrayOf("*/*")) }, enabled = !isWorking,
+                OutlinedButton(onClick = { if (!isWorking) selectExplorerNup.launch(arrayOf("*/*")) }, enabled = !isWorking,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)) {
-                    Text(nupFileName?.let { "Open another NUP: $it" } ?: "Choose NUP file to explore", maxLines = 1)
+                    Text(explorerNupName?.let { "Explorer NUP: $it" } ?: "Choose NUP file to explore", maxLines = 1)
                 }
                 Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = { if (!isWorking) selectExtractFolder.launch(null) }, enabled = !isWorking,
+                OutlinedButton(onClick = { if (!isWorking) selectExplorerFolder.launch(null) }, enabled = !isWorking,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)) {
-                    Text(extractFolderName?.let { "Output folder: $it" } ?: "Choose extraction folder", maxLines = 1)
+                    Text(explorerFolderName?.let { "Selected-file output: $it" } ?: "Choose selected-file output folder", maxLines = 1)
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
-                        val archiveUri = nupFileUri ?: return@OutlinedButton
-                        scope.launch {
-                            isWorking = true
-                            try {
-                                val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, archiveUri) }
-                                layoutSession?.close()
-                                layoutSession = opened
-                                layoutEntries = opened.files()
-                                selectedLayoutPaths = opened.files().filter { it.type != "Other" }.map { it.path }.toSet()
-                                val candidates = opened.files().count { it.type != "Other" }
-                                status = if (opened.files().isEmpty()) "The NUP directory index is empty. Confirm the selected file format, then try opening it again."
-                                    else "Ready: ${opened.files().size} files indexed ($candidates layout/text files recognized). Search any path to explore the rest."
-                            } catch (error: Throwable) {
-                                status = "Layout scan failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
-                            } finally { isWorking = false }
-                        }
+                        explorerNupUri?.let(::startExplorer)
                     },
-                    enabled = nupFileUri != null && !isWorking,
+                    enabled = explorerNupUri != null && !isWorking,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
-                ) { Text(if (layoutEntries.isEmpty()) "Explore all NUP files" else "Rescan files (${layoutEntries.size})") }
+                ) { Text(if (layoutEntries.isEmpty()) "Open / rescan NUP index" else "Rescan NUP index (${layoutEntries.size})") }
                 if (layoutEntries.isEmpty() && !isWorking) {
-                    Text(if (nupFileUri == null) "Choose a NUP file above. The file tree will load automatically."
+                    Text(if (explorerNupUri == null) "Choose a NUP file above. Its index opens automatically; SARC contents stay unopened until you tap Browse."
                         else "No files are indexed. Use Rescan, or choose a different NUP file.", color = Color(0xFFFFD180), fontSize = 13.sp)
                 }
                 if (layoutEntries.isNotEmpty()) {
@@ -348,6 +366,24 @@ private fun NupManagerScreen() {
                                         Text(entry.path, color = Color.White, fontSize = 12.sp)
                                         Text("${entry.type} • ${formatBytes(entry.size)} • ${if (entry.name.endsWith(".sarc.zs", true)) "compressed SARC archive" else if (entry.priority == 0) "dialog/text priority" else "file"}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
                                     }
+                                    if (entry.isArchive) TextButton(enabled = !isWorking, onClick = {
+                                        val session = layoutSession ?: return@TextButton
+                                        isWorking = true
+                                        progressText = "Opening ${entry.name}…"
+                                        scope.launch {
+                                            try {
+                                                val children = withContext(Dispatchers.IO) { session.expandArchive(entry) }
+                                                layoutEntries = session.files()
+                                                selectedLayoutPaths = selectedLayoutPaths + children.filter { it.type != "Other" }.map { it.path }
+                                                status = "Browsed ${entry.name}: ${children.size} files found. Select any files to extract."
+                                            } catch (error: Throwable) {
+                                                status = "Cannot browse ${entry.name}: ${error.localizedMessage ?: error.message ?: "Invalid archive"}"
+                                            } finally {
+                                                isWorking = false
+                                                progressText = ""
+                                            }
+                                        }
+                                    }) { Text("Browse") }
                                     if (entry.type != "Other") TextButton(onClick = { scope.launch { preview = withContext(Dispatchers.IO) { LayoutAnalyzers.analyze(entry.type, layoutSession!!.read(entry)) } } }) { Text("Preview") }
                                 }
                             }
@@ -356,22 +392,30 @@ private fun NupManagerScreen() {
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = {
                         val session = layoutSession
-                        val destination = extractFolderUri
+                        val destination = explorerFolderUri
                         if (session == null) return@Button
                         if (destination == null) {
-                            status = "Choose an output folder in the Extract NUP section first."
+                            status = "Choose an output folder in the Explorer section first."
                         } else {
                             isWorking = true
+                            progress = 0f
+                            progressText = "Preparing selected-file extraction…"
                             scope.launch {
                                 try {
                                     val result = withContext(Dispatchers.IO) {
-                                        extractSelectedFiles(context, session, layoutEntries.filter { selectedLayoutPaths.contains(it.path) }, destination)
+                                        extractSelectedFiles(context, session, layoutEntries.filter { selectedLayoutPaths.contains(it.path) }, destination) { current, total, path ->
+                                            val fraction = if (total > 0) current.toFloat() / total else 0f
+                                            scope.launch(Dispatchers.Main) {
+                                                progress = fraction
+                                                progressText = "Extracting selection ($current / $total): $path"
+                                            }
+                                        }
                                     }
                                     status = "Extracted ${result.second} selected files to ${result.first}."
                                     Toast.makeText(context, "Selected files extracted", Toast.LENGTH_LONG).show()
                                 } catch (error: Throwable) {
                                     status = "Selected extraction failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
-                                } finally { isWorking = false }
+                                } finally { isWorking = false; progressText = "" }
                             }
                         }
                     }, enabled = selectedLayoutPaths.isNotEmpty() && !isWorking, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))) { Text("Extract selected files / folder contents", color = Color(0xFF09251D), fontWeight = FontWeight.Bold) }

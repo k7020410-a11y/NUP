@@ -2,11 +2,8 @@ package com.nupmanager
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.github.luben.zstd.ZstdInputStream
-import java.io.File
-import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -63,7 +60,10 @@ class NupExtractor(private val context: Context) {
         destinationTreeUri: Uri,
         onProgress: (completedFiles: Int, totalFiles: Int, fileName: String) -> Unit = { _, _, _ -> }
     ): Result {
-        val temporary = spoolSourceToAvailableCache(sourceUri)
+        val descriptor = context.contentResolver.openFileDescriptor(sourceUri, "r")
+            ?: throw NupFormatException("Cannot open the selected NUP file")
+        val raf = try { RandomAccessFile(descriptor.fileDescriptor, "r") }
+            catch (error: Throwable) { descriptor.close(); throw NupFormatException("The selected storage provider does not support direct random access") }
         try {
             val destination = DocumentFile.fromTreeUri(context, destinationTreeUri)
                 ?: throw NupFormatException("Cannot open the selected destination folder")
@@ -71,7 +71,6 @@ class NupExtractor(private val context: Context) {
                 throw NupFormatException("The selected destination is not writable")
             }
 
-            RandomAccessFile(temporary, "r").use { raf ->
                 val parsed = parse(raf)
                 val sourceName = DocumentFile.fromSingleUri(context, sourceUri)?.name ?: "package.nup"
                 val baseName = sourceName.substringBeforeLast('.', sourceName).ifBlank { "package" }
@@ -125,55 +124,9 @@ class NupExtractor(private val context: Context) {
                     throw error
                 }
                 return Result(outputRoot.name ?: "${baseName}_extracted", completed, extractedBytes)
-            }
         } finally {
-            temporary.delete()
+            try { raf.close() } finally { descriptor.close() }
         }
-    }
-
-    private fun spoolSourceToAvailableCache(sourceUri: Uri): File {
-        val candidates = listOfNotNull(context.externalCacheDir, context.cacheDir).distinct()
-        candidates.forEach { dir ->
-            dir.listFiles()?.filter { it.name.startsWith("nup-extract-") && it.name.endsWith(".nup") }
-                ?.forEach { it.delete() }
-        }
-        val sourceSize = try {
-            context.contentResolver.query(sourceUri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
-            } ?: -1L
-        } catch (_: Exception) { -1L }
-
-        var lastNoSpace: IOException? = null
-        for (dir in candidates) {
-            if (!dir.exists() && !dir.mkdirs()) continue
-            val freeBytes = dir.usableSpace
-            if (sourceSize > 0L && freeBytes > 0L && freeBytes < sourceSize) {
-                lastNoSpace = IOException("Not enough free space in ${dir.absolutePath}")
-                continue
-            }
-            val temporary = try { File.createTempFile("nup-extract-", ".nup", dir) }
-                catch (e: IOException) { lastNoSpace = e; continue }
-            try {
-                context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                    temporary.outputStream().buffered().use { output -> input.copyTo(output, 128 * 1024) }
-                } ?: throw NupFormatException("Cannot open the selected NUP file")
-                return temporary
-            } catch (e: IOException) {
-                temporary.delete()
-                if (!isNoSpace(e)) throw e
-                lastNoSpace = e
-            } catch (e: Throwable) {
-                temporary.delete()
-                throw e
-            }
-        }
-        if (lastNoSpace != null) {
-            throw NupFormatException(
-                "Not enough free space for the temporary NUP copy. The app tried shared app storage and private cache; " +
-                    "free space there or move the archive to a storage location with more room."
-            )
-        }
-        throw NupFormatException("Cannot create temporary storage for extraction")
     }
 
     private fun isNoSpace(error: Throwable): Boolean {
