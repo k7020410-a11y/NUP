@@ -70,6 +70,11 @@ private fun NupManagerScreen() {
     var progress by remember { mutableStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
+    var layoutSession by remember { mutableStateOf<LayoutArchiveSession?>(null) }
+    var layoutEntries by remember { mutableStateOf<List<LayoutArchiveSession.ArchiveEntry>>(emptyList()) }
+    var selectedLayoutPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var layoutQuery by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<AnalysisResult?>(null) }
 
     val selectPackFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -143,6 +148,28 @@ private fun NupManagerScreen() {
                     progressText = ""
                 }
             }
+        }
+    }
+
+    val createRtlPackage = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val session = layoutSession ?: return@rememberLauncherForActivityResult
+        if (uri != null) scope.launch {
+            isWorking = true
+            try {
+                withContext(Dispatchers.IO) {
+                    val chosen = layoutEntries.filter { selectedLayoutPaths.contains(it.path) }
+                    val temp = File(context.cacheDir, "rtl-${UUID.randomUUID()}.zip")
+                    try {
+                        exportRtlPackage(session, chosen, temp)
+                        context.contentResolver.openOutputStream(uri, "w")?.use { out -> temp.inputStream().use { it.copyTo(out, 128 * 1024) } }
+                            ?: error("Cannot write ZIP output")
+                    } finally { temp.delete() }
+                }
+                status = "Exported RTL Analysis Package (${selectedLayoutPaths.size} files)."
+                Toast.makeText(context, "RTL package exported", Toast.LENGTH_LONG).show()
+            } catch (error: Throwable) {
+                status = "RTL export failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
+            } finally { isWorking = false }
         }
     }
 
@@ -246,6 +273,61 @@ private fun NupManagerScreen() {
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8490FF))
                 ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
+            }
+
+            SectionCard(title = "LAYOUT EXPLORER", subtitle = "Read RomFS/Layout UI files directly from a NUP without extracting them") {
+                OutlinedButton(
+                    onClick = {
+                        val archiveUri = nupFileUri ?: return@OutlinedButton
+                        scope.launch {
+                            isWorking = true
+                            try {
+                                val opened = withContext(Dispatchers.IO) { LayoutArchiveSession.open(context, archiveUri) }
+                                layoutSession?.close()
+                                layoutSession = opened
+                                layoutEntries = opened.files()
+                                selectedLayoutPaths = opened.files().map { it.path }.toSet()
+                                status = "Found ${opened.files().size} Layout analysis files."
+                            } catch (error: Throwable) {
+                                status = "Layout scan failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
+                            } finally { isWorking = false }
+                        }
+                    },
+                    enabled = nupFileUri != null && !isWorking,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                ) { Text(if (layoutEntries.isEmpty()) "Explore RomFS / Layout" else "Rescan Layout (${layoutEntries.size})") }
+                if (layoutEntries.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search paths, dialog, text, menu") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    val shown = layoutEntries.filter { layoutQuery.isBlank() || it.path.contains(layoutQuery, true) }
+                    Text("Selected ${selectedLayoutPaths.size} / ${layoutEntries.size}", color = Color(0xFFD1D7F5), fontSize = 12.sp)
+                    Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        shown.forEach { entry ->
+                            val checked = selectedLayoutPaths.contains(entry.path)
+                            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)), modifier = Modifier.fillMaxWidth()) {
+                                Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = checked, onCheckedChange = { on -> selectedLayoutPaths = if (on) selectedLayoutPaths + entry.path else selectedLayoutPaths - entry.path })
+                                    Column(Modifier.weight(1f)) {
+                                        Text(entry.path, color = Color.White, fontSize = 12.sp)
+                                        Text("${entry.type} • ${formatBytes(entry.size)} • ${if (entry.priority == 0) "dialog/text priority" else "UI"}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { scope.launch { preview = withContext(Dispatchers.IO) { LayoutAnalyzers.analyze(entry.type, layoutSession!!.read(entry)) } } }) { Text("Preview") }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = { if (selectedLayoutPaths.isNotEmpty()) createRtlPackage.launch("Export RTL Analysis Package.zip") }, enabled = selectedLayoutPaths.isNotEmpty() && !isWorking, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))) { Text("Export RTL Analysis Package", color = Color(0xFF09251D), fontWeight = FontWeight.Bold) }
+                }
+            }
+            preview?.let { result ->
+                SectionCard(title = "READ-ONLY PREVIEW · ${result.type}", subtitle = result.summary) {
+                    result.sections.take(40).forEach { Text(it, color = Color(0xFFB9C1DD), fontSize = 11.sp) }
+                    result.panes.forEach { pane -> Text("${pane.kind} ${pane.name} — pos ${pane.x},${pane.y}; size ${pane.width}×${pane.height}; alignment ${pane.alignment ?: "Unknown"}", color = Color.White, fontSize = 12.sp) }
+                    result.animationTargets.forEach { Text("Animation target: $it", color = Color.White, fontSize = 12.sp) }
+                    result.messages.take(20).forEach { Text("${it.first}: ${it.second}", color = Color.White, fontSize = 12.sp) }
+                }
             }
 
             if (isWorking) {
