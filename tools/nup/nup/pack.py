@@ -29,6 +29,11 @@ def have_zstd() -> bool:
     return zstandard is not None
 
 
+def _align_up(value: int, alignment: int) -> int:
+    """Return the first aligned offset at or after value."""
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
 def _locate_content_dirs(packages: list[PackInput],
                          roots: list[DirObj]) -> list[F.Package]:
     """Package records; exefs/romfs located from root children by name."""
@@ -181,7 +186,10 @@ def pack(out_path: str, src: str, *, level: int = 3, keep_listings: bool = False
     toc_size = (F._toc_head_s.size + len(pkg_records) * F.PKG_SIZE
                 + dir_count * F.DIR_SIZE + file_count * F.FILE_SIZE
                 + slot_count * 4 + tree.pool_size)
-    blob_offset = (F.HEADER_SIZE + toc_size + F.EXTENT_ALIGN - 1) & ~(F.EXTENT_ALIGN - 1)
+    # TOC size is deliberately not rounded.  The zero-filled gap before the
+    # aligned blob region is padding outside the TOC, matching peanuts-native.
+    blob_offset = _align_up(F.HEADER_SIZE + toc_size, F.EXTENT_ALIGN)
+    assert blob_offset >= F.HEADER_SIZE + toc_size
 
     zc = zstandard.ZstdCompressor(level=level) if have_zstd() else None
 

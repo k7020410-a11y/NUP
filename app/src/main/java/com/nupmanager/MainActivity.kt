@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -137,35 +139,39 @@ private fun NupManagerScreen() {
         }
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF101426), Color(0xFF1D2340)))
     ) {
-        Card(
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("NUP Manager", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Create and extract NUP containers",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.secondary,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(22.dp))
-                Text("Create NUP", modifier = Modifier.fillMaxWidth(), fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                Spacer(Modifier.height(8.dp))
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(horizontal = 22.dp, vertical = 24.dp)) {
+                    Text("NUP MANAGER", fontSize = 12.sp, letterSpacing = 2.sp,
+                        fontWeight = FontWeight.Bold, color = Color(0xFFA9B4FF))
+                    Spacer(Modifier.height(7.dp))
+                    Text("Package. Extract. Done.", fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold, color = Color.White)
+                    Spacer(Modifier.height(6.dp))
+                    Text("A clean and reliable workspace for your NUP containers.",
+                        fontSize = 14.sp, color = Color(0xFFD1D7F5))
+                }
+            }
+
+            SectionCard(title = "CREATE NUP", subtitle = "Pack a selected game folder into a compatible .nup file") {
                 OutlinedButton(
                     onClick = { if (!isWorking) selectPackFolder.launch(null) },
                     enabled = !isWorking,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) { Text(inputFolderName?.let { "Source: $it" } ?: "Select source folder") }
-                Spacer(Modifier.height(8.dp))
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                ) { Text(inputFolderName?.let { "Source: $it" } ?: "Choose source folder", maxLines = 1) }
+                Spacer(Modifier.height(9.dp))
                 Button(
                     onClick = {
                         val folderName = inputFolderName.orEmpty().substringBeforeLast('.', inputFolderName.orEmpty())
@@ -173,29 +179,24 @@ private fun NupManagerScreen() {
                         createNupFile.launch("$folderName.nup")
                     },
                     enabled = inputFolderUri != null && !isWorking,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00B894))
-                ) { Text("Pack to .nup", color = Color.White) }
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))
+                ) { Text("Create NUP file", color = Color(0xFF09251D), fontWeight = FontWeight.Bold) }
+            }
 
-                Divider(Modifier.padding(vertical = 20.dp), color = Color(0xFF45465A))
-
-                Text("Extract NUP", modifier = Modifier.fillMaxWidth(), fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                Spacer(Modifier.height(8.dp))
+            SectionCard(title = "EXTRACT NUP", subtitle = "Open a NUP file and restore its contents to a folder") {
                 OutlinedButton(
                     onClick = { if (!isWorking) selectNupFile.launch(arrayOf("*/*")) },
                     enabled = !isWorking,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) { Text(nupFileName?.let { "NUP file: $it" } ?: "Select .nup file") }
-                Spacer(Modifier.height(8.dp))
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                ) { Text(nupFileName?.let { "NUP file: $it" } ?: "Choose .nup file", maxLines = 1) }
+                Spacer(Modifier.height(9.dp))
                 OutlinedButton(
                     onClick = { if (!isWorking) selectExtractFolder.launch(null) },
                     enabled = !isWorking,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) { Text(extractFolderName?.let { "Destination: $it" } ?: "Select extraction folder") }
-                Spacer(Modifier.height(8.dp))
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp)
+                ) { Text(extractFolderName?.let { "Destination: $it" } ?: "Choose destination folder", maxLines = 1) }
+                Spacer(Modifier.height(9.dp))
                 Button(
                     onClick = {
                         val archiveUri = nupFileUri ?: return@Button
@@ -228,29 +229,41 @@ private fun NupManagerScreen() {
                         }
                     },
                     enabled = nupFileUri != null && extractFolderUri != null && !isWorking,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White) }
-
-                if (isWorking) {
-                    Spacer(Modifier.height(16.dp))
-                    LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(8.dp))
-                    Text(progressText, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface, textAlign = TextAlign.Center)
-                }
-                if (status.isNotEmpty() && !isWorking) {
-                    Spacer(Modifier.height(14.dp))
-                    Text(status, fontSize = 13.sp, color = MaterialTheme.colorScheme.secondary, textAlign = TextAlign.Center)
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Files and folders are accessed through Android's system picker; no broad storage access is needed.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                    textAlign = TextAlign.Center
-                )
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8490FF))
+                ) { Text(if (isWorking && progressText.startsWith("Extracting")) "Extracting..." else "Extract NUP", color = Color.White, fontWeight = FontWeight.Bold) }
             }
+
+            if (isWorking) {
+                Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("WORKING", fontSize = 11.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFA9B4FF))
+                        Spacer(Modifier.height(9.dp))
+                        LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth(), color = Color(0xFF39D39F), trackColor = Color(0xFF3A426A))
+                        Spacer(Modifier.height(8.dp))
+                        Text(progressText, fontSize = 12.sp, color = Color(0xFFD1D7F5), textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            } else if (status.isNotEmpty()) {
+                Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF202842)), modifier = Modifier.fillMaxWidth()) {
+                    Text(status, fontSize = 13.sp, color = Color(0xFFD1D7F5), modifier = Modifier.padding(16.dp), textAlign = TextAlign.Center)
+                }
+            }
+            Text("Uses Android's system picker. No broad storage permission is required.", fontSize = 11.sp,
+                color = Color(0xFFAEB7D5), textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp))
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(title: String, subtitle: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF1C2340)), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(18.dp)) {
+            Text(title, fontSize = 12.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB7C0FF))
+            Spacer(Modifier.height(5.dp))
+            Text(subtitle, fontSize = 13.sp, color = Color(0xFFB9C1DD))
+            Spacer(Modifier.height(14.dp))
+            content()
         }
     }
 }

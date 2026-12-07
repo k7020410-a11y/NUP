@@ -208,11 +208,14 @@ class NupExtractor(private val context: Context) {
         if (flags != 0) throw NupFormatException("Unsupported NUP header flags")
         if (declaredFileSize != actualLength) throw NupFormatException("NUP file size does not match its header")
         if (packageCount !in 1..10_000) throw NupFormatException("Invalid package count")
-        if (tocSize < 48 || tocSize % 16L != 0L || tocSize > Int.MAX_VALUE || tocOffset < 0 || tocOffset > actualLength - tocSize) {
+        if (tocSize < 48 || tocSize > Int.MAX_VALUE || tocOffset < 0 || tocOffset > actualLength - tocSize) {
             throw NupFormatException("Invalid table-of-contents bounds")
         }
         if (blobOffset < tocOffset + tocSize || blobOffset > actualLength) {
             throw NupFormatException("Invalid NUP blob offset")
+        }
+        if (blobOffset % 16L != 0L) {
+            throw NupFormatException("NUP blob offset is not 16-byte aligned")
         }
         raf.seek(tocOffset)
         val toc = ByteArray(tocSize.toInt())
