@@ -13,6 +13,9 @@ import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.min
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 private fun u32(b: ByteArray, p: Int): Long = ByteBuffer.wrap(b, p, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xffffffffL
 private fun i64(b: ByteArray, p: Int): Long = ByteBuffer.wrap(b, p, 8).order(ByteOrder.LITTLE_ENDIAN).long
@@ -92,6 +95,37 @@ class LayoutArchiveSession private constructor(
             if (input.read() != -1) throw IllegalArgumentException("NUP entry exceeds its declared size: ${entry.path}")
         }
         require(MessageDigest.isEqual(digest.digest(), entry.sha256)) { "SHA-256 mismatch for ${entry.path}" }
+    }
+
+    /** Write one indexed romfs directory as a standard ZIP file. */
+    @Synchronized fun writeFolderZip(
+        folderPath: String,
+        output: java.io.OutputStream,
+        onProgress: (completedFiles: Int, totalFiles: Int, path: String) -> Unit = { _, _, _ -> }
+    ): Int {
+        require(folderPath.split('/').firstOrNull().equals("romfs", ignoreCase = true) && folderPath.contains('/')) {
+            "Choose a folder inside romfs"
+        }
+        val prefix = folderPath.trimEnd('/') + "/"
+        val selected = entries.filter { it.path.startsWith(prefix) }
+        require(selected.isNotEmpty()) { "The selected romfs folder contains no indexed files" }
+        val zip = ZipOutputStream(output.buffered())
+        zip.setLevel(Deflater.BEST_SPEED)
+        zip.use { archive ->
+            archive.putNextEntry(ZipEntry(folderPath.substringAfterLast('/') + "/"))
+            archive.closeEntry()
+            selected.forEachIndexed { index, entry ->
+                val relativePath = entry.path.removePrefix(prefix)
+                require(relativePath.isNotBlank() && relativePath.split('/').all {
+                    it.isNotBlank() && it != "." && it != ".." && !it.contains('\\') && !it.contains('\u0000')
+                }) { "Unsafe ZIP entry path" }
+                archive.putNextEntry(ZipEntry("${folderPath.substringAfterLast('/')}/$relativePath"))
+                write(entry, archive)
+                archive.closeEntry()
+                onProgress(index + 1, selected.size, entry.path)
+            }
+        }
+        return selected.size
     }
 
     /** Open only the requested .sarc/.sarc.zs. The main NUP scan never decompresses every archive. */
@@ -319,6 +353,36 @@ class LayoutArchiveSession private constructor(
         private fun utf8(bytes: ByteArray, offset: Int, length: Int): String =
             bytes.copyOfRange(offset, offset + length).toString(Charsets.UTF_8)
     }
+}
+
+data class RomfsFolderInfo(
+    val path: String,
+    val name: String,
+    val parentPath: String,
+    val fileCount: Int,
+    val sizeBytes: Long
+)
+
+fun buildRomfsFolderIndex(entries: List<LayoutArchiveSession.ArchiveEntry>): List<RomfsFolderInfo> {
+    data class MutableFolder(val path: String, val name: String, val parentPath: String, var files: Int = 0, var bytes: Long = 0)
+    val folders = LinkedHashMap<String, MutableFolder>()
+    for (entry in entries) {
+        val parts = entry.path.split('/')
+        if (parts.size < 3 || !parts.first().equals("romfs", ignoreCase = true)) continue
+        var current = parts.first()
+        for (component in parts.drop(1).dropLast(1)) {
+            val parent = current
+            current = "$current/$component"
+            val folder = folders.getOrPut(current) {
+                MutableFolder(current, component, parent)
+            }
+            folder.files++
+            folder.bytes += entry.size
+        }
+    }
+    return folders.values
+        .map { RomfsFolderInfo(it.path, it.name, it.parentPath, it.files, it.bytes) }
+        .sortedWith(compareBy<RomfsFolderInfo> { it.parentPath }.thenBy { it.name.lowercase(Locale.ROOT) })
 }
 
 data class PaneInfo(val kind: String, val name: String, val x: Float?, val y: Float?, val width: Float?, val height: Float?, val alignment: String?, val parent: String?)

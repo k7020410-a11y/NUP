@@ -88,6 +88,8 @@ private fun NupManagerScreen() {
     var status by remember { mutableStateOf("") }
     var layoutSession by remember { mutableStateOf<LayoutArchiveSession?>(null) }
     var layoutEntries by remember { mutableStateOf<List<LayoutArchiveSession.ArchiveEntry>>(emptyList(), referentialEqualityPolicy()) }
+    var romfsCurrentPath by remember { mutableStateOf("romfs") }
+    var selectedRomfsFolder by remember { mutableStateOf<String?>(null) }
     var selectedLayoutPaths by remember { mutableStateOf<Set<String>>(emptySet(), referentialEqualityPolicy()) }
     var layoutQuery by remember { mutableStateOf("") }
     var filteredLayoutQuery by remember { mutableStateOf("") }
@@ -100,6 +102,40 @@ private fun NupManagerScreen() {
     var extractionLog by remember { mutableStateOf("") }
     var showExtractionLog by remember { mutableStateOf(false) }
     var pendingNotificationJob by remember { mutableStateOf<ExtractionJobRecord?>(null) }
+    val romfsFolders = remember(layoutEntries) { buildRomfsFolderIndex(layoutEntries) }
+    val createRomfsZip = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val folderPath = selectedRomfsFolder
+        val session = layoutSession
+        if (uri != null && folderPath != null && session != null) {
+            isWorking = true
+            progress = 0f
+            progressText = "Preparing ZIP export…"
+            scope.launch {
+                try {
+                    val count = withContext(Dispatchers.IO) {
+                        val stream = context.contentResolver.openOutputStream(uri, "w")
+                            ?: throw IllegalStateException("Cannot open the selected ZIP output")
+                        stream.use { output ->
+                            session.writeFolderZip(folderPath, output) { current, total, path ->
+                                val fraction = if (total > 0) current.toFloat() / total else 0f
+                                scope.launch(Dispatchers.Main) {
+                                    progress = fraction
+                                    progressText = "Creating ZIP ($current / $total): $path"
+                                }
+                            }
+                        }
+                    }
+                    status = "Created ZIP for $folderPath with $count files."
+                    Toast.makeText(context, "ROMFS folder ZIP created", Toast.LENGTH_LONG).show()
+                } catch (error: Throwable) {
+                    status = "ROMFS ZIP export failed: ${error.localizedMessage ?: error.message ?: "Unknown error"}"
+                } finally {
+                    isWorking = false
+                    progressText = ""
+                }
+            }
+        }
+    }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val record = pendingNotificationJob
         pendingNotificationJob = null
@@ -166,6 +202,8 @@ private fun NupManagerScreen() {
         activePage = 1
         layoutEntries = emptyList()
         selectedLayoutPaths = emptySet()
+        selectedRomfsFolder = null
+        romfsCurrentPath = "romfs"
         layoutQuery = ""
         preview = null
         isWorking = true
@@ -447,6 +485,67 @@ private fun NupManagerScreen() {
                 }
                 if (layoutEntries.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
+                    SectionCard(title = "ROMFS FOLDERS", subtitle = "Browse folders under romfs, select one, then save its contents as a ZIP file") {
+                        val currentFolders = romfsFolders.filter { folder ->
+                            if (romfsCurrentPath.equals("romfs", ignoreCase = true)) folder.parentPath.equals("romfs", ignoreCase = true)
+                            else folder.parentPath == romfsCurrentPath
+                        }
+                        val selectedFolderInfo = romfsFolders.firstOrNull { it.path == selectedRomfsFolder }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                enabled = !isWorking && romfsCurrentPath.contains('/'),
+                                onClick = { romfsCurrentPath = romfsCurrentPath.substringBeforeLast('/') }
+                            ) { Text("Up") }
+                            Text(romfsCurrentPath, color = Color(0xFFD1D7F5), fontSize = 12.sp)
+                        }
+                        if (currentFolders.isEmpty()) {
+                            Text("No subfolders found here. Expand a SARC archive with Browse in the file list below if its contents are needed.",
+                                color = Color(0xFFFFD180), fontSize = 12.sp)
+                        } else {
+                            LazyColumn(
+                                Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(currentFolders) { folder ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF252D55)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            RadioButton(
+                                                selected = selectedRomfsFolder == folder.path,
+                                                enabled = !isWorking,
+                                                onClick = { selectedRomfsFolder = folder.path }
+                                            )
+                                            Column(Modifier.weight(1f)) {
+                                                Text(folder.name, color = Color.White, fontSize = 13.sp)
+                                                Text("${folder.fileCount} files · ${formatBytes(folder.sizeBytes)}", color = Color(0xFFB9C1DD), fontSize = 11.sp)
+                                            }
+                                            TextButton(enabled = !isWorking, onClick = { romfsCurrentPath = folder.path }) {
+                                                Text("Open")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Button(
+                            enabled = selectedFolderInfo != null && !isWorking,
+                            onClick = {
+                                val folder = selectedFolderInfo ?: return@Button
+                                val safeName = folder.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "romfs_folder" }
+                                createRomfsZip.launch("$safeName.zip")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(13.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39D39F))
+                        ) {
+                            Text(
+                                selectedFolderInfo?.let { "Save ${it.name} as ZIP" } ?: "Select a ROMFS folder",
+                                color = Color(0xFF09251D), fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     OutlinedTextField(value = layoutQuery, onValueChange = { layoutQuery = it }, label = { Text("Search path, folder, or filename (e.g. romfs/Layout)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
                     val matches = layoutMatches
